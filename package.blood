@@ -1,0 +1,11 @@
+/// Pure Blood NMEA 0183 GNSS/Maritime Parser & ITU-R M.1371 AIS Decoder.
+/// Supports GGA, RMC, GSA, GSV, GLL, VTG, ZDA, HDT, HDM, MWV, DBT, DPT, ROT, TXT,
+/// stateful `NmeaState` stream aggregation, `format_nmea_sentence`, and full multi-fragment
+/// `!AIVDM`/`!AIVDO` 6-bit armored AIS decoding (Types 1, 2, 3, 4, 5, 18, 19, 21, 24).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "nmea_ais"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,1282 @@
+/// Complete zero-allocation NMEA 0183 sentence parsers (GGA, RMC, GSA, GSV, GLL, VTG, ZDA,
+/// HDT, HDM, MWV, DBT, DPT, ROT, TXT) and `NmeaState` stream aggregator.
+namespace nmea_ais
+
+/// Parse any supported NMEA 0183 sentence directly from raw ASCII bytes (zero heap allocations).
+pub fn parse_nmea_bytes(raw: [u8]) -> NmeaMessage fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(raw)?
+    if frame.prefix != 36u8 {
+        fail .InvalidFraming { at: 0u64 }
+    }
+    let data: [u8] = raw[frame.data_start..frame.data_end]
+    match frame.kind {
+        .Gga => .Gga(parse_gga_data(frame.talker, data)?),
+        .Rmc => .Rmc(parse_rmc_data(frame.talker, data)?),
+        .Gsa => .Gsa(parse_gsa_data(frame.talker, data)?),
+        .Gsv => .Gsv(parse_gsv_data(frame.talker, data)?),
+        .Gll => .Gll(parse_gll_data(frame.talker, data)?),
+        .Vtg => .Vtg(parse_vtg_data(frame.talker, data)?),
+        .Zda => .Zda(parse_zda_data(frame.talker, data)?),
+        .Hdt => .Hdt(parse_hdt_data(frame.talker, data)?),
+        .Hdm => .Hdm(parse_hdm_data(frame.talker, data)?),
+        .Mwv => .Mwv(parse_mwv_data(frame.talker, data)?),
+        .Dbt => .Dbt(parse_dbt_data(frame.talker, data)?),
+        .Dpt => .Dpt(parse_dpt_data(frame.talker, data)?),
+        .Rot => .Rot(parse_rot_data(frame.talker, data)?),
+        .Txt => .Txt(parse_txt_data(frame.talker, data)?),
+        .Vdm => fail .UnsupportedSentence { b0: 86u8, b1: 68u8, b2: 77u8 },
+        .Vdo => fail .UnsupportedSentence { b0: 86u8, b1: 68u8, b2: 79u8 },
+        .Unknown { b0, b1, b2 } => fail .UnsupportedSentence { b0, b1, b2 },
+    }
+}
+
+/// Parse any supported NMEA 0183 sentence from a string slice (zero heap allocations).
+@inline
+pub fn parse_nmea_str(sentence: str) -> NmeaMessage fails { NmeaAisError } {
+    parse_nmea_bytes(sentence)?
+}
+
+// --- Typed Sentence Parsers ---
+
+/// Parse a complete `$--GGA,...*HH` sentence.
+pub fn parse_gga(sentence: [u8]) -> GgaData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Gga {
+        fail .WrongSentenceType
+    }
+    parse_gga_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--RMC,...*HH` sentence.
+pub fn parse_rmc(sentence: [u8]) -> RmcData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Rmc {
+        fail .WrongSentenceType
+    }
+    parse_rmc_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--GSA,...*HH` sentence.
+pub fn parse_gsa(sentence: [u8]) -> GsaData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Gsa {
+        fail .WrongSentenceType
+    }
+    parse_gsa_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--GSV,...*HH` sentence.
+pub fn parse_gsv(sentence: [u8]) -> GsvData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Gsv {
+        fail .WrongSentenceType
+    }
+    parse_gsv_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--GLL,...*HH` sentence.
+pub fn parse_gll(sentence: [u8]) -> GllData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Gll {
+        fail .WrongSentenceType
+    }
+    parse_gll_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--VTG,...*HH` sentence.
+pub fn parse_vtg(sentence: [u8]) -> VtgData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Vtg {
+        fail .WrongSentenceType
+    }
+    parse_vtg_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--ZDA,...*HH` sentence.
+pub fn parse_zda(sentence: [u8]) -> ZdaData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Zda {
+        fail .WrongSentenceType
+    }
+    parse_zda_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--HDT,...*HH` sentence.
+pub fn parse_hdt(sentence: [u8]) -> HdtData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Hdt {
+        fail .WrongSentenceType
+    }
+    parse_hdt_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--HDM,...*HH` sentence.
+pub fn parse_hdm(sentence: [u8]) -> HdmData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Hdm {
+        fail .WrongSentenceType
+    }
+    parse_hdm_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--MWV,...*HH` sentence.
+pub fn parse_mwv(sentence: [u8]) -> MwvData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Mwv {
+        fail .WrongSentenceType
+    }
+    parse_mwv_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--DBT,...*HH` sentence.
+pub fn parse_dbt(sentence: [u8]) -> DbtData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Dbt {
+        fail .WrongSentenceType
+    }
+    parse_dbt_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--DPT,...*HH` sentence.
+pub fn parse_dpt(sentence: [u8]) -> DptData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Dpt {
+        fail .WrongSentenceType
+    }
+    parse_dpt_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--ROT,...*HH` sentence.
+pub fn parse_rot(sentence: [u8]) -> RotData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Rot {
+        fail .WrongSentenceType
+    }
+    parse_rot_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+/// Parse a complete `$--TXT,...*HH` sentence.
+pub fn parse_txt(sentence: [u8]) -> TxtData fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(sentence)?
+    if frame.prefix != 36u8 || frame.kind != .Txt {
+        fail .WrongSentenceType
+    }
+    parse_txt_data(frame.talker, sentence[frame.data_start..frame.data_end])?
+}
+
+// --- Payload Parsers ---
+
+/// Parse GGA payload: `hhmmss.ss,ddmm.mm,a,dddmm.mm,a,x,xx,x.x,x.x,M,x.x,M,x.x,xxxx`
+priv fn parse_gga_data(talker: TalkerId, data: [u8]) -> GgaData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    // 1. UTC fix time
+    let (t_s, t_e) = scan_field_comma(data, mut pos, end)?
+    let fix_time: Option<UtcTime> = parse_opt_hms_span(data, t_s, t_e)?
+
+    // 2-5. Latitude, N/S, Longitude, E/W
+    let lat_lon: Option<(f64, f64)> = parse_lat_lon_fields(data, mut pos, end)?
+    if pos >= end || data[pos] != 44u8 {
+        fail .InvalidFraming { at: pos }
+    }
+    pos = pos + 1u64
+
+    // 6. Fix quality (0..8)
+    let (fq_s, fq_e) = scan_field_comma(data, mut pos, end)?
+    if fq_e - fq_s != 1u64 {
+        fail .InvalidField { at: fq_s }
+    }
+    let fix_quality: FixQuality = match data[fq_s] {
+        48u8 => .Invalid,
+        49u8 => .Gps,
+        50u8 => .Dgps,
+        51u8 => .Pps,
+        52u8 => .Rtk,
+        53u8 => .FloatRtk,
+        54u8 => .Estimated,
+        55u8 => .Manual,
+        56u8 => .Simulation,
+        _ => fail .InvalidField { at: fq_s },
+    }
+
+    // 7. Number of satellites
+    let (ns_s, ns_e) = scan_field_comma(data, mut pos, end)?
+    let num_satellites: Option<u32> = if ns_s == ns_e { .None } else { .Some(parse_u32_span(data, ns_s, ns_e)?) }
+
+    // 8. HDOP
+    let (hd_s, hd_e) = scan_field_comma(data, mut pos, end)?
+    let hdop: Option<f32> = parse_opt_f32_span(data, hd_s, hd_e)?
+
+    // 9. Altitude
+    let (alt_s, alt_e) = scan_field_comma(data, mut pos, end)?
+    let altitude_m: Option<f32> = parse_opt_f32_span(data, alt_s, alt_e)?
+
+    // 10. Altitude units ('M' or empty)
+    let (au_s, au_e) = scan_field_comma(data, mut pos, end)?
+    if au_s != au_e && (au_e - au_s != 1u64 || data[au_s] != 77u8) {
+        fail .InvalidField { at: au_s }
+    }
+
+    // 11. Geoid separation
+    let (gs_s, gs_e) = scan_field_comma(data, mut pos, end)?
+    let geoid_separation_m: Option<f32> = parse_opt_f32_span(data, gs_s, gs_e)?
+
+    // 12. Geoid units ('M' or empty)
+    let (gu_s, gu_e, has_more12) = scan_field(data, mut pos, end)
+    if gu_s != gu_e && (gu_e - gu_s != 1u64 || data[gu_s] != 77u8) {
+        fail .InvalidField { at: gu_s }
+    }
+
+    // 13-14. Optional DGPS age and station ID
+    let dgps_age_s: Option<f32> = .None
+    let dgps_station_id: Option<u16> = .None
+    if has_more12 {
+        let (age_s, age_e, has_more13) = scan_field(data, mut pos, end)
+        dgps_age_s = parse_opt_f32_span(data, age_s, age_e)?
+        if has_more13 {
+            let (st_s, st_e, _) = scan_field(data, mut pos, end)
+            if st_s != st_e {
+                dgps_station_id = .Some(parse_u16_span(data, st_s, st_e)?)
+            }
+        }
+    }
+
+    let latitude: Option<f64> = if lat_lon is .Some(pair) { .Some(pair.0) } else { .None }
+    let longitude: Option<f64> = if lat_lon is .Some(pair) { .Some(pair.1) } else { .None }
+
+    GgaData {
+        talker,
+        fix_time,
+        latitude,
+        longitude,
+        fix_quality,
+        num_satellites,
+        hdop,
+        altitude_m,
+        geoid_separation_m,
+        dgps_age_s,
+        dgps_station_id,
+    }
+}
+
+/// Parse RMC payload: `hhmmss.ss,A,ddmm.mm,a,dddmm.mm,a,x.x,x.x,ddmmyy,x.x,a[,m[,s]]`
+priv fn parse_rmc_data(talker: TalkerId, data: [u8]) -> RmcData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    // 1. UTC fix time
+    let (t_s, t_e) = scan_field_comma(data, mut pos, end)?
+    let fix_time: Option<UtcTime> = parse_opt_hms_span(data, t_s, t_e)?
+
+    // 2. Status (A, D, V)
+    let (st_s, st_e) = scan_field_comma(data, mut pos, end)?
+    if st_e - st_s != 1u64 {
+        fail .InvalidField { at: st_s }
+    }
+    let status: RmcStatus = match data[st_s] {
+        65u8 => .Autonomous,
+        68u8 => .Differential,
+        86u8 => .Invalid,
+        _ => fail .InvalidField { at: st_s },
+    }
+
+    // 3-6. Latitude, N/S, Longitude, E/W
+    let lat_lon: Option<(f64, f64)> = parse_lat_lon_fields(data, mut pos, end)?
+    if pos >= end || data[pos] != 44u8 {
+        fail .InvalidFraming { at: pos }
+    }
+    pos = pos + 1u64
+
+    // 7. Speed over ground in knots
+    let (sp_s, sp_e) = scan_field_comma(data, mut pos, end)?
+    let speed_knots: Option<f32> = parse_opt_f32_span(data, sp_s, sp_e)?
+
+    // 8. True course in degrees
+    let (tc_s, tc_e) = scan_field_comma(data, mut pos, end)?
+    let true_course_deg: Option<f32> = parse_opt_f32_span(data, tc_s, tc_e)?
+
+    // 9. Date ddmmyy
+    let (dt_s, dt_e) = scan_field_comma(data, mut pos, end)?
+    let fix_date: Option<UtcDate> = if dt_s == dt_e { .None } else { .Some(parse_date_ddmmyy_span(data, dt_s, dt_e)?) }
+
+    // 10-11. Magnetic variation & E/W
+    let (mv_s, mv_e) = scan_field_comma(data, mut pos, end)?
+    let (md_s, md_e, has_faa) = scan_field(data, mut pos, end)
+    let magnetic_variation_deg: Option<f32> = if mv_s == mv_e {
+        .None
+    } else {
+        let mag: f32 = parse_f32_span(data, mv_s, mv_e)?
+        if md_e - md_s != 1u64 {
+            fail .InvalidField { at: md_s }
+        }
+        let dir: u8 = data[md_s]
+        if dir == 69u8 {
+            .Some(mag)
+        } else if dir == 87u8 {
+            .Some(-mag)
+        } else {
+            fail .InvalidField { at: md_s }
+        }
+    }
+
+    // 12. Optional NMEA 2.3 FAA mode indicator
+    let faa_mode: Option<FaaMode> = .None
+    let nav_status: Option<RmcNavStatus> = .None
+    if has_faa {
+        let (fm_s, fm_e, has_nav) = scan_field(data, mut pos, end)
+        if fm_s != fm_e {
+            if fm_e - fm_s != 1u64 {
+                fail .InvalidField { at: fm_s }
+            }
+            let .Some(m) = FaaMode.from_byte(data[fm_s]) else {
+                fail .InvalidField { at: fm_s }
+            }
+            faa_mode = .Some(m)
+        }
+        // 13. Optional NMEA 4.1 Nav status
+        if has_nav {
+            let (ns_s, ns_e, _) = scan_field(data, mut pos, end)
+            if ns_s != ns_e {
+                if ns_e - ns_s != 1u64 {
+                    fail .InvalidField { at: ns_s }
+                }
+                let ns_val: RmcNavStatus = match data[ns_s] {
+                    65u8 => .Autonomous,
+                    68u8 => .Differential,
+                    69u8 => .Estimated,
+                    77u8 => .Manual,
+                    78u8 => .NotValid,
+                    83u8 => .Simulator,
+                    86u8 => .Valid,
+                    _ => fail .InvalidField { at: ns_s },
+                }
+                nav_status = .Some(ns_val)
+            }
+        }
+    }
+
+    let latitude: Option<f64> = if lat_lon is .Some(pair) { .Some(pair.0) } else { .None }
+    let longitude: Option<f64> = if lat_lon is .Some(pair) { .Some(pair.1) } else { .None }
+
+    RmcData {
+        talker,
+        fix_time,
+        status,
+        latitude,
+        longitude,
+        speed_knots,
+        true_course_deg,
+        fix_date,
+        magnetic_variation_deg,
+        faa_mode,
+        nav_status,
+    }
+}
+
+/// Parse GSA payload: `M/A,1/2/3,prn1,...,prnN,pdop,hdop,vdop[,system_id]`
+priv fn parse_gsa_data(talker: TalkerId, data: [u8]) -> GsaData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    // 1. Selection mode (M/A)
+    let (m1_s, m1_e) = scan_field_comma(data, mut pos, end)?
+    if m1_e - m1_s != 1u64 {
+        fail .InvalidField { at: m1_s }
+    }
+    let selection_mode: GsaSelectionMode = match data[m1_s] {
+        77u8 => .Manual,
+        65u8 => .Automatic,
+        _ => fail .InvalidField { at: m1_s },
+    }
+
+    // 2. Fix mode (1/2/3)
+    let (m2_s, m2_e) = scan_field_comma(data, mut pos, end)?
+    if m2_e - m2_s != 1u64 {
+        fail .InvalidField { at: m2_s }
+    }
+    let fix_mode: GsaFixMode = match data[m2_s] {
+        49u8 => .NoFix,
+        50u8 => .Fix2D,
+        51u8 => .Fix3D,
+        _ => fail .InvalidField { at: m2_s },
+    }
+
+    // Check for empty-DOP tail (e.g. "$GPGSA,A,1,,,,*32" or "$GNGSA,A,1,,,,,,,,,,,,,,,,1*1D")
+    let prns: [u32; 24] = [0u32; 24]
+    let prn_count: u8 = 0u8
+    let pdop: Option<f32> = .None
+    let hdop: Option<f32> = .None
+    let vdop: Option<f32> = .None
+    let tail_sys: Option<GnssSystem> = .None
+
+    // Collect comma-delimited field spans from pos..end into a compact 64-byte stack table (offsets <= 102)
+    let f_starts: [u8; 32] = [0u8; 32]
+    let f_ends: [u8; 32] = [0u8; 32]
+    let f_count: u64 = 0u64
+    let cur: u64 = pos
+    while true {
+        if f_count >= 32u64 {
+            fail .CapacityExceeded { max_len: MAX_GSA_PRNS }
+        }
+        let (fs, fe, more) = scan_field(data, mut cur, end)
+        f_starts[f_count] = fs.to_u8()
+        f_ends[f_count] = fe.to_u8()
+        f_count = f_count + 1u64
+        if !more {
+            break
+        }
+    }
+
+    // Detect if all fields except possibly the last are empty (empty-DOP no-fix form)
+    let all_empty_before_last: bool = true
+    if f_count > 1u64 {
+        for k in 0u64..(f_count - 1u64) {
+            if f_starts[k] != f_ends[k] {
+                all_empty_before_last = false
+                break
+            }
+        }
+    }
+
+    if all_empty_before_last && f_count >= 2u64 {
+        let last_s: u64 = f_starts[f_count - 1u64].to_u64()
+        let last_e: u64 = f_ends[f_count - 1u64].to_u64()
+        if last_s != last_e {
+            let sid: u8 = parse_u8_span(data, last_s, last_e)?
+            let .Some(sys) = GnssSystem.from_system_id(sid) else {
+                fail .ValueOutOfRange { at: last_s }
+            }
+            tail_sys = .Some(sys)
+        }
+    } else {
+        // Locate PDOP, HDOP, VDOP (and optional trailing System ID).
+        // Standard GSA has 12 PRN slots + PDOP + HDOP + VDOP (+ optional System ID),
+        // while variable-PRN receivers may emit other counts. Determine if final field is
+        // an integer System ID (only when f_count >= 4 and penultimate 3 fields contain a dot
+        // or f_count == 16 / 28).
+        let has_sys_id: bool = false
+        if f_count >= 4u64 {
+            let last_s: u64 = f_starts[f_count - 1u64].to_u64()
+            let last_e: u64 = f_ends[f_count - 1u64].to_u64()
+            let prev_s: u64 = f_starts[f_count - 2u64].to_u64()
+            let prev_e: u64 = f_ends[f_count - 2u64].to_u64()
+            // Trailing System ID is a single integer digit 1..6 with no '.' after VDOP (which has '.')
+            if last_e - last_s == 1u64 && data[last_s] >= 49u8 && data[last_s] <= 54u8 {
+                if span_contains_byte(data, prev_s, prev_e, 46u8) || f_count == 16u64 {
+                    has_sys_id = true
+                }
+            }
+        }
+
+        let dop_end: u64 = if has_sys_id { f_count - 1u64 } else { f_count }
+        if dop_end < 3u64 {
+            fail .InvalidField { at: pos }
+        }
+        let pdop_idx: u64 = dop_end - 3u64
+        let hdop_idx: u64 = dop_end - 2u64
+        let vdop_idx: u64 = dop_end - 1u64
+
+        // Parse PRN slots 0..pdop_idx
+        for k in 0u64..pdop_idx {
+            let s: u64 = f_starts[k].to_u64()
+            let e: u64 = f_ends[k].to_u64()
+            if s != e {
+                if prn_count.to_u64() >= MAX_GSA_PRNS {
+                    fail .CapacityExceeded { max_len: MAX_GSA_PRNS }
+                }
+                prns[prn_count.to_u64()] = parse_u32_span(data, s, e)?
+                prn_count = prn_count + 1u8
+            }
+        }
+
+        pdop = parse_opt_f32_span(data, f_starts[pdop_idx].to_u64(), f_ends[pdop_idx].to_u64())?
+        hdop = parse_opt_f32_span(data, f_starts[hdop_idx].to_u64(), f_ends[hdop_idx].to_u64())?
+        vdop = parse_opt_f32_span(data, f_starts[vdop_idx].to_u64(), f_ends[vdop_idx].to_u64())?
+
+        if has_sys_id {
+            let ls: u64 = f_starts[f_count - 1u64].to_u64()
+            let le: u64 = f_ends[f_count - 1u64].to_u64()
+            let sid: u8 = parse_u8_span(data, ls, le)?
+            let .Some(sys) = GnssSystem.from_system_id(sid) else {
+                fail .ValueOutOfRange { at: ls }
+            }
+            tail_sys = .Some(sys)
+        }
+    }
+
+    // Reconcile talker-implied GNSS system with optional trailing System ID
+    let talker_sys: Option<GnssSystem> = match talker.code() {
+        0x4750u16 => .Some(.Gps),     // GP
+        0x474Cu16 => .Some(.Glonass), // GL
+        0x4741u16 => .Some(.Galileo), // GA
+        0x4244u16 | 0x4742u16 => .Some(.Beidou), // BD / GB
+        0x4751u16 | 0x515Au16 => .Some(.Qzss),   // GQ / QZ
+        0x4749u16 => .Some(.NavIc),   // GI
+        _ => .None,
+    }
+
+    if talker_sys is .Some(ts) {
+        if tail_sys is .Some(es) {
+            if ts != es {
+                fail .SystemIdMismatch
+            }
+        }
+    }
+
+    let final_sys: Option<GnssSystem> = if tail_sys is .Some(es) { .Some(es) } else { talker_sys }
+
+    GsaData {
+        talker,
+        selection_mode,
+        fix_mode,
+        prns,
+        prn_count,
+        pdop,
+        hdop,
+        vdop,
+        system: final_sys,
+    }
+}
+
+/// Return `true` if byte `needle` appears in `src[start..end]`.
+@inline(always)
+priv fn span_contains_byte(src: [u8], start: u64, end: u64, needle: u8) -> bool {
+    let i: u64 = start
+    while i < end {
+        if src[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Parse GSV payload: `total_msgs,msg_num,sats_in_view,(prn,elev,azim,snr)x0..4[,signal_id]`
+priv fn parse_gsv_data(talker: TalkerId, data: [u8]) -> GsvData fails { NmeaAisError } {
+    let gnss: GnssSystem = match talker.code() {
+        0x4750u16 => .Gps,                     // GP
+        0x474Cu16 => .Glonass,                 // GL
+        0x4741u16 => .Galileo,                 // GA
+        0x4244u16 | 0x4742u16 => .Beidou,      // BD / GB
+        0x4749u16 => .NavIc,                   // GI
+        0x4751u16 | 0x5051u16 | 0x515Au16 => .Qzss, // GQ / PQ / QZ
+        0x474Eu16 => .MultiGnss,               // GN
+        _ => fail .UnknownTalker { b0: talker.b0, b1: talker.b1 },
+    }
+
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    let (tm_s, tm_e) = scan_field_comma(data, mut pos, end)?
+    let total_msgs: u16 = parse_u16_span(data, tm_s, tm_e)?
+
+    let (mn_s, mn_e) = scan_field_comma(data, mut pos, end)?
+    let msg_num: u16 = parse_u16_span(data, mn_s, mn_e)?
+
+    let (sv_s, sv_e, has_sats) = scan_field(data, mut pos, end)
+    let sats_in_view: u16 = parse_u16_span(data, sv_s, sv_e)?
+
+    let sats: [Option<SatelliteInfo>; 4] = [.None, .None, .None, .None]
+    let signal_id: Option<u8> = .None
+
+    if has_sats {
+        // Scan up to 4 satellite quadruples (prn, elev, azim, snr)
+        let slot: u64 = 0u64
+        while slot < 4u64 && pos <= end {
+            // Check if only a single trailing NMEA 4.10 signal_id field remains (no further commas in quadruple)
+            let save_pos: u64 = pos
+            let (f0_s, f0_e, c0) = scan_field(data, mut pos, end)
+            if !c0 {
+                // Single trailing field -> optional NMEA 4.10 hex Signal ID
+                if f0_s != f0_e {
+                    if f0_e - f0_s != 1u64 {
+                        fail .InvalidField { at: f0_s }
+                    }
+                    let nib: u8 = hex_nibble(data[f0_s])
+                    if nib == 255u8 {
+                        fail .InvalidField { at: f0_s }
+                    }
+                    signal_id = .Some(nib)
+                }
+                pos = end + 1u64
+                break
+            }
+            // Look ahead: if this was an empty slot or partial final slot, read remaining 3 fields
+            let (f1_s, f1_e, c1) = scan_field(data, mut pos, end)
+            if !c1 {
+                // Only 2 fields left (e.g. signal_id,vendor_sys_id for PQ)
+                pos = save_pos
+                break
+            }
+            let (f2_s, f2_e, c2) = scan_field(data, mut pos, end)
+            let f3_s: u64 = 0u64
+            let f3_e: u64 = 0u64
+            let c3: bool = false
+            if c2 {
+                let (s3, e3, m3) = scan_field(data, mut pos, end)
+                f3_s = s3
+                f3_e = e3
+                c3 = m3
+            }
+
+            let prn_opt: Option<u32> = if f0_s == f0_e { .None } else { .Some(parse_u32_span(data, f0_s, f0_e)?) }
+            let elev: Option<f32> = parse_opt_f32_span(data, f1_s, f1_e)?
+            let azim: Option<f32> = parse_opt_f32_span(data, f2_s, f2_e)?
+            let snr: Option<f32> = if c2 { parse_opt_f32_span(data, f3_s, f3_e)? } else { .None }
+
+            if prn_opt is .Some(prn) {
+                sats[slot] = .Some(SatelliteInfo {
+                    gnss,
+                    prn,
+                    elevation_deg: elev,
+                    azimuth_deg: azim,
+                    snr_db: snr,
+                    signal_id: .None,
+                })
+            }
+            slot = slot + 1u64
+            if !c2 || !c3 {
+                pos = end + 1u64
+                break
+            }
+        }
+
+        // Optional trailing NMEA 4.10+ hex Signal ID after 4 satellites
+        if pos <= end && signal_id.is_none() {
+            let (sig_s, sig_e, _) = scan_field(data, mut pos, end)
+            if sig_s != sig_e {
+                if sig_e - sig_s != 1u64 {
+                    fail .InvalidField { at: sig_s }
+                }
+                let nib: u8 = hex_nibble(data[sig_s])
+                if nib == 255u8 {
+                    fail .InvalidField { at: sig_s }
+                }
+                signal_id = .Some(nib)
+            }
+        }
+    }
+
+    if signal_id is .Some(sid) {
+        for k in 0u64..4u64 {
+            if sats[k] is .Some(sat) {
+                sats[k] = .Some(SatelliteInfo { signal_id: .Some(sid), ..sat })
+            }
+        }
+    }
+
+    GsvData {
+        talker,
+        gnss,
+        total_msgs,
+        msg_num,
+        sats_in_view,
+        sats,
+        signal_id,
+    }
+}
+
+/// Parse GLL payload: `ddmm.mm,a,dddmm.mm,a,hhmmss.ss,A/V[,mode]`
+priv fn parse_gll_data(talker: TalkerId, data: [u8]) -> GllData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    let lat_lon: Option<(f64, f64)> = parse_lat_lon_fields(data, mut pos, end)?
+    if pos >= end || data[pos] != 44u8 {
+        fail .InvalidFraming { at: pos }
+    }
+    pos = pos + 1u64
+
+    let (t_s, t_e) = scan_field_comma(data, mut pos, end)?
+    let fix_time: Option<UtcTime> = parse_opt_hms_span(data, t_s, t_e)?
+
+    let (v_s, v_e, has_mode) = scan_field(data, mut pos, end)
+    if v_e - v_s != 1u64 {
+        fail .InvalidField { at: v_s }
+    }
+    let valid: bool = match data[v_s] {
+        65u8 => true,  // 'A'
+        86u8 => false, // 'V'
+        _ => fail .InvalidField { at: v_s },
+    }
+
+    let faa_mode: Option<FaaMode> = .None
+    if has_mode {
+        let (m_s, m_e, _) = scan_field(data, mut pos, end)
+        if m_s != m_e {
+            if m_e - m_s != 1u64 {
+                fail .InvalidField { at: m_s }
+            }
+            let .Some(m) = FaaMode.from_byte(data[m_s]) else {
+                fail .InvalidField { at: m_s }
+            }
+            faa_mode = .Some(m)
+        }
+    }
+
+    let latitude: Option<f64> = if lat_lon is .Some(pair) { .Some(pair.0) } else { .None }
+    let longitude: Option<f64> = if lat_lon is .Some(pair) { .Some(pair.1) } else { .None }
+
+    GllData {
+        talker,
+        latitude,
+        longitude,
+        fix_time,
+        valid,
+        faa_mode,
+    }
+}
+
+/// Parse VTG payload: `x.x,T,x.x,M,x.x,N,x.x,K[,m]`
+priv fn parse_vtg_data(talker: TalkerId, data: [u8]) -> VtgData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    let (tt_s, tt_e) = scan_field_comma(data, mut pos, end)?
+    let true_track_deg: Option<f32> = parse_opt_f32_span(data, tt_s, tt_e)?
+
+    let (tu_s, tu_e) = scan_field_comma(data, mut pos, end)?
+    if tu_s != tu_e && (tu_e - tu_s != 1u64 || data[tu_s] != 84u8) {
+        fail .InvalidField { at: tu_s }
+    }
+
+    let (mt_s, mt_e) = scan_field_comma(data, mut pos, end)?
+    let magnetic_track_deg: Option<f32> = parse_opt_f32_span(data, mt_s, mt_e)?
+
+    let (mu_s, mu_e) = scan_field_comma(data, mut pos, end)?
+    if mu_s != mu_e && (mu_e - mu_s != 1u64 || data[mu_s] != 77u8) {
+        fail .InvalidField { at: mu_s }
+    }
+
+    let (kn_s, kn_e) = scan_field_comma(data, mut pos, end)?
+    let speed_knots: Option<f32> = parse_opt_f32_span(data, kn_s, kn_e)?
+
+    let (nu_s, nu_e) = scan_field_comma(data, mut pos, end)?
+    if nu_s != nu_e && (nu_e - nu_s != 1u64 || data[nu_s] != 78u8) {
+        fail .InvalidField { at: nu_s }
+    }
+
+    let (kp_s, kp_e) = scan_field_comma(data, mut pos, end)?
+    let speed_kph: Option<f32> = parse_opt_f32_span(data, kp_s, kp_e)?
+
+    let (ku_s, ku_e, has_mode) = scan_field(data, mut pos, end)
+    if ku_s != ku_e && (ku_e - ku_s != 1u64 || data[ku_s] != 75u8) {
+        fail .InvalidField { at: ku_s }
+    }
+
+    let faa_mode: Option<FaaMode> = .None
+    if has_mode {
+        let (m_s, m_e, _) = scan_field(data, mut pos, end)
+        if m_s != m_e {
+            if m_e - m_s != 1u64 {
+                fail .InvalidField { at: m_s }
+            }
+            let .Some(m) = FaaMode.from_byte(data[m_s]) else {
+                fail .InvalidField { at: m_s }
+            }
+            faa_mode = .Some(m)
+        }
+    }
+
+    VtgData {
+        talker,
+        true_track_deg,
+        magnetic_track_deg,
+        speed_knots,
+        speed_kph,
+        faa_mode,
+    }
+}
+
+/// Parse ZDA payload: `hhmmss.ss,dd,mm,yyyy,zh,zm`
+priv fn parse_zda_data(talker: TalkerId, data: [u8]) -> ZdaData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    let (t_s, t_e) = scan_field_comma(data, mut pos, end)?
+    let utc_time: Option<UtcTime> = parse_opt_hms_span(data, t_s, t_e)?
+
+    let (d_s, d_e) = scan_field_comma(data, mut pos, end)?
+    let day: Option<u8> = if d_s == d_e {
+        .None
+    } else {
+        let dv: u8 = parse_u8_span(data, d_s, d_e)?
+        if dv < 1u8 || dv > 31u8 {
+            fail .ValueOutOfRange { at: d_s }
+        }
+        .Some(dv)
+    }
+
+    let (m_s, m_e) = scan_field_comma(data, mut pos, end)?
+    let month: Option<u8> = if m_s == m_e {
+        .None
+    } else {
+        let mv: u8 = parse_u8_span(data, m_s, m_e)?
+        if mv < 1u8 || mv > 12u8 {
+            fail .ValueOutOfRange { at: m_s }
+        }
+        .Some(mv)
+    }
+
+    let (y_s, y_e) = scan_field_comma(data, mut pos, end)?
+    let year: Option<u16> = if y_s == y_e {
+        .None
+    } else {
+        if y_e - y_s != 4u64 {
+            fail .InvalidField { at: y_s }
+        }
+        .Some(parse_u16_span(data, y_s, y_e)?)
+    }
+
+    let (zh_s, zh_e) = scan_field_comma(data, mut pos, end)?
+    let sign: i8 = 1i8
+    let local_zone_hours: Option<i8> = if zh_s == zh_e {
+        .None
+    } else {
+        let zs: u64 = zh_s
+        if data[zs] == 45u8 {
+            sign = -1i8
+            zs = zs + 1u64
+        } else if data[zs] == 43u8 {
+            zs = zs + 1u64
+        }
+        let hv: u8 = parse_u8_span(data, zs, zh_e)?
+        if hv > 13u8 {
+            fail .ValueOutOfRange { at: zh_s }
+        }
+        .Some(hv.to_i8() * sign)
+    }
+
+    let (zm_s, zm_e, _) = scan_field(data, mut pos, end)
+    let local_zone_minutes: Option<i8> = if zm_s == zm_e {
+        .None
+    } else {
+        let zms: u64 = zm_s
+        let m_sign: i8 = sign
+        if data[zms] == 45u8 {
+            m_sign = -1i8
+            zms = zms + 1u64
+        }
+        let mv: u8 = parse_u8_span(data, zms, zm_e)?
+        if mv > 59u8 {
+            fail .ValueOutOfRange { at: zm_s }
+        }
+        .Some(mv.to_i8() * m_sign)
+    }
+
+    ZdaData {
+        talker,
+        utc_time,
+        day,
+        month,
+        year,
+        local_zone_hours,
+        local_zone_minutes,
+    }
+}
+
+/// Parse HDT payload: `x.x,T`
+priv fn parse_hdt_data(talker: TalkerId, data: [u8]) -> HdtData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    let (h_s, h_e) = scan_field_comma(data, mut pos, end)?
+    let heading_true_deg: Option<f32> = parse_opt_f32_span(data, h_s, h_e)?
+
+    let (u_s, u_e, _) = scan_field(data, mut pos, end)
+    if u_e - u_s != 1u64 || data[u_s] != 84u8 {
+        fail .InvalidField { at: u_s }
+    }
+
+    HdtData { talker, heading_true_deg }
+}
+
+/// Parse HDM payload: `x.x,M`
+priv fn parse_hdm_data(talker: TalkerId, data: [u8]) -> HdmData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    let (h_s, h_e) = scan_field_comma(data, mut pos, end)?
+    let heading_magnetic_deg: Option<f32> = parse_opt_f32_span(data, h_s, h_e)?
+
+    let (u_s, u_e, _) = scan_field(data, mut pos, end)
+    if u_e - u_s != 1u64 || data[u_s] != 77u8 {
+        fail .InvalidField { at: u_s }
+    }
+
+    HdmData { talker, heading_magnetic_deg }
+}
+
+/// Parse MWV payload: `x.x,R/T,x.x,K/M/N/S,A/V`
+priv fn parse_mwv_data(talker: TalkerId, data: [u8]) -> MwvData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    let (a_s, a_e) = scan_field_comma(data, mut pos, end)?
+    let wind_angle_deg: Option<f32> = parse_opt_f32_span(data, a_s, a_e)?
+
+    let (r_s, r_e) = scan_field_comma(data, mut pos, end)?
+    let reference: Option<WindReference> = if r_s == r_e {
+        .None
+    } else if r_e - r_s == 1u64 {
+        match data[r_s] {
+            82u8 => .Some(.Relative),
+            84u8 => .Some(.Theoretical),
+            _ => fail .InvalidField { at: r_s },
+        }
+    } else {
+        fail .InvalidField { at: r_s }
+    }
+
+    let (s_s, s_e) = scan_field_comma(data, mut pos, end)?
+    let wind_speed: Option<f32> = parse_opt_f32_span(data, s_s, s_e)?
+
+    let (u_s, u_e) = scan_field_comma(data, mut pos, end)?
+    let speed_unit: Option<WindSpeedUnit> = if u_s == u_e {
+        .None
+    } else if u_e - u_s == 1u64 {
+        match data[u_s] {
+            75u8 => .Some(.KilometersPerHour),
+            77u8 => .Some(.MetersPerSecond),
+            78u8 => .Some(.Knots),
+            83u8 => .Some(.StatuteMilesPerHour),
+            _ => fail .InvalidField { at: u_s },
+        }
+    } else {
+        fail .InvalidField { at: u_s }
+    }
+
+    let (v_s, v_e, _) = scan_field(data, mut pos, end)
+    if v_e - v_s != 1u64 {
+        fail .InvalidField { at: v_s }
+    }
+    let valid: bool = match data[v_s] {
+        65u8 => true,
+        86u8 => false,
+        _ => fail .InvalidField { at: v_s },
+    }
+
+    MwvData {
+        talker,
+        wind_angle_deg,
+        reference,
+        wind_speed,
+        speed_unit,
+        valid,
+    }
+}
+
+/// Parse DBT payload: `x.x,f,x.x,M,x.x,F`
+priv fn parse_dbt_data(talker: TalkerId, data: [u8]) -> DbtData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    let (ft_s, ft_e) = scan_field_comma(data, mut pos, end)?
+    let depth_feet: Option<f64> = parse_opt_f64_span(data, ft_s, ft_e)?
+
+    let (fu_s, fu_e) = scan_field_comma(data, mut pos, end)?
+    if fu_s != fu_e && (fu_e - fu_s != 1u64 || (data[fu_s] != 102u8 && data[fu_s] != 70u8)) {
+        fail .InvalidField { at: fu_s }
+    }
+
+    let (m_s, m_e) = scan_field_comma(data, mut pos, end)?
+    let depth_meters: Option<f64> = parse_opt_f64_span(data, m_s, m_e)?
+
+    let (mu_s, mu_e) = scan_field_comma(data, mut pos, end)?
+    if mu_s != mu_e && (mu_e - mu_s != 1u64 || data[mu_s] != 77u8) {
+        fail .InvalidField { at: mu_s }
+    }
+
+    let (fa_s, fa_e) = scan_field_comma(data, mut pos, end)?
+    let depth_fathoms: Option<f64> = parse_opt_f64_span(data, fa_s, fa_e)?
+
+    let (fau_s, fau_e, _) = scan_field(data, mut pos, end)
+    if fau_s != fau_e && (fau_e - fau_s != 1u64 || data[fau_s] != 70u8) {
+        fail .InvalidField { at: fau_s }
+    }
+
+    DbtData {
+        talker,
+        depth_feet,
+        depth_meters,
+        depth_fathoms,
+    }
+}
+
+/// Parse DPT payload: `depth_m,offset_m[,max_range_m]`
+priv fn parse_dpt_data(talker: TalkerId, data: [u8]) -> DptData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    let (d_s, d_e) = scan_field_comma(data, mut pos, end)?
+    let depth_meters: Option<f64> = parse_opt_f64_span(data, d_s, d_e)?
+    if depth_meters is .Some(dm) {
+        if dm < 0.0 {
+            fail .ValueOutOfRange { at: d_s }
+        }
+    }
+
+    let (o_s, o_e, has_max) = scan_field(data, mut pos, end)
+    let offset_meters: Option<f64> = parse_opt_f64_span(data, o_s, o_e)?
+
+    let max_range_scale_m: Option<f64> = .None
+    if has_max {
+        let (r_s, r_e, extra) = scan_field(data, mut pos, end)
+        if extra {
+            fail .InvalidField { at: pos }
+        }
+        max_range_scale_m = parse_opt_f64_span(data, r_s, r_e)?
+    }
+
+    DptData {
+        talker,
+        depth_meters,
+        offset_meters,
+        max_range_scale_m,
+    }
+}
+
+/// Parse ROT payload: `x.x,A/V`
+priv fn parse_rot_data(talker: TalkerId, data: [u8]) -> RotData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    let (r_s, r_e) = scan_field_comma(data, mut pos, end)?
+    let rate_of_turn_deg_per_min: Option<f32> = parse_opt_f32_span(data, r_s, r_e)?
+
+    let (v_s, v_e, _) = scan_field(data, mut pos, end)
+    if v_e - v_s != 1u64 {
+        fail .InvalidField { at: v_s }
+    }
+    let valid: bool = match data[v_s] {
+        65u8 => true,
+        86u8 => false,
+        _ => fail .InvalidField { at: v_s },
+    }
+
+    RotData {
+        talker,
+        rate_of_turn_deg_per_min,
+        valid,
+    }
+}
+
+/// Parse TXT payload: `total_msgs,msg_num,severity,text`
+priv fn parse_txt_data(talker: TalkerId, data: [u8]) -> TxtData fails { NmeaAisError } {
+    let end: u64 = data.len()
+    let pos: u64 = 0u64
+
+    let (tm_s, tm_e) = scan_field_comma(data, mut pos, end)?
+    let total_msgs: u8 = parse_u8_span(data, tm_s, tm_e)?
+
+    let (mn_s, mn_e) = scan_field_comma(data, mut pos, end)?
+    let msg_num: u8 = parse_u8_span(data, mn_s, mn_e)?
+
+    let (sv_s, sv_e) = scan_field_comma(data, mut pos, end)?
+    let severity: u8 = parse_u8_span(data, sv_s, sv_e)?
+
+    let text_len: u64 = end - pos
+    if text_len > MAX_TXT_LEN {
+        fail .CapacityExceeded { max_len: MAX_TXT_LEN }
+    }
+
+    let text_buf: [u8; 64] = [0u8; 64]
+    for i in 0u64..text_len {
+        text_buf[i] = data[pos + i]
+    }
+
+    TxtData {
+        talker,
+        total_msgs,
+        msg_num,
+        severity,
+        text_buf,
+        text_len: text_len.to_u8(),
+    }
+}
+
+// --- Stateful `NmeaState` Stream Aggregator ---
+
+/// Apply a parsed `NmeaMessage` to `state`, updating position, velocity, DOP, satellites, and sensor readings.
+pub fn NmeaState.update_message(mut state: NmeaState, msg: NmeaMessage) {
+    state.sentences_processed = state.sentences_processed + 1u64
+    match msg {
+        .Gga(g) => {
+            if g.fix_time is .Some(t) {
+                state.fix_time = .Some(t)
+            }
+            state.fix_quality = .Some(g.fix_quality)
+            if g.latitude is .Some(lat) {
+                state.latitude = .Some(lat)
+            }
+            if g.longitude is .Some(lon) {
+                state.longitude = .Some(lon)
+            }
+            if g.num_satellites is .Some(ns) {
+                state.num_satellites = .Some(ns)
+            }
+            if g.hdop is .Some(h) {
+                state.hdop = .Some(h)
+            }
+            if g.altitude_m is .Some(a) {
+                state.altitude_m = .Some(a)
+            }
+            if g.geoid_separation_m is .Some(gs) {
+                state.geoid_separation_m = .Some(gs)
+            }
+        }
+        .Rmc(r) => {
+            if r.fix_time is .Some(t) {
+                state.fix_time = .Some(t)
+            }
+            if r.fix_date is .Some(d) {
+                state.fix_date = .Some(d)
+            }
+            state.fix_quality = .Some(match r.status {
+                .Autonomous => .Gps,
+                .Differential => .Dgps,
+                .Invalid => .Invalid,
+            })
+            if r.latitude is .Some(lat) {
+                state.latitude = .Some(lat)
+            }
+            if r.longitude is .Some(lon) {
+                state.longitude = .Some(lon)
+            }
+            if r.speed_knots is .Some(s) {
+                state.speed_knots = .Some(s)
+            }
+            if r.true_course_deg is .Some(c) {
+                state.true_course_deg = .Some(c)
+            }
+        }
+        .Gsa(g) => {
+            state.active_prns.clear()
+            for i in 0u64..g.prn_count.to_u64() {
+                state.active_prns.push(g.prns[i])
+            }
+            if g.pdop is .Some(p) {
+                state.pdop = .Some(p)
+            }
+            if g.hdop is .Some(h) {
+                state.hdop = .Some(h)
+            }
+            if g.vdop is .Some(v) {
+                state.vdop = .Some(v)
+            }
+        }
+        .Gsv(g) => {
+            if g.msg_num == 1u16 {
+                // Remove older entries for this constellation on start of a new GSV cycle
+                let kept: Vec<SatelliteInfo> = Vec.with_capacity<SatelliteInfo>(state.satellites_in_view.len() + 4u64)
+                for s in state.satellites_in_view {
+                    if s.gnss != g.gnss {
+                        kept.push(s)
+                    }
+                }
+                state.satellites_in_view = kept
+            }
+            for k in 0u64..4u64 {
+                if g.sats[k] is .Some(sat) {
+                    state.satellites_in_view.push(sat)
+                }
+            }
+        }
+        .Gll(g) => {
+            if g.latitude is .Some(lat) {
+                state.latitude = .Some(lat)
+            }
+            if g.longitude is .Some(lon) {
+                state.longitude = .Some(lon)
+            }
+            if g.fix_time is .Some(t) {
+                state.fix_time = .Some(t)
+            }
+            if g.faa_mode is .Some(m) {
+                state.fix_quality = .Some(m.to_fix_quality())
+            } else {
+                state.fix_quality = .Some(if g.valid { .Gps } else { .Invalid })
+            }
+        }
+        .Vtg(v) => {
+            if v.true_track_deg is .Some(c) {
+                state.true_course_deg = .Some(c)
+            }
+            if v.speed_over_ground_knots() is .Some(s) {
+                state.speed_knots = .Some(s)
+            }
+        }
+        .Zda(z) => {
+            if z.utc_time is .Some(t) {
+                state.fix_time = .Some(t)
+            }
+            if z.utc_date() is .Some(d) {
+                state.fix_date = .Some(d)
+            }
+        }
+        .Hdt(h) => {
+            if h.heading_true_deg is .Some(hdg) {
+                state.heading_true_deg = .Some(hdg)
+            }
+        }
+        .Hdm(h) => {
+            if h.heading_magnetic_deg is .Some(hdg) {
+                state.heading_magnetic_deg = .Some(hdg)
+            }
+        }
+        .Mwv(w) => {
+            if w.valid {
+                if w.wind_angle_deg is .Some(a) {
+                    state.wind_angle_deg = .Some(a)
+                }
+                if w.wind_speed is .Some(sp) {
+                    state.wind_speed = .Some(sp)
+                }
+            }
+        }
+        .Dbt(d) => {
+            if d.depth_meters is .Some(dm) {
+                state.depth_meters = .Some(dm)
+            }
+        }
+        .Dpt(d) => {
+            if d.depth_meters is .Some(dm) {
+                state.depth_meters = .Some(dm)
+            }
+        }
+        .Rot(r) => {
+            if r.valid {
+                if r.rate_of_turn_deg_per_min is .Some(rot) {
+                    state.rate_of_turn_deg_per_min = .Some(rot)
+                }
+            }
+        }
+        .Txt(t) => {
+            state.last_txt = .Some(t)
+        }
+    }
+}
+
+/// Parse one NMEA 0183 sentence from bytes and merge it into `state`, returning the parsed `NmeaMessage`.
+pub fn NmeaState.update_bytes(mut state: NmeaState, raw: [u8]) -> NmeaMessage fails { NmeaAisError } {
+    let msg: NmeaMessage = parse_nmea_bytes(raw)?
+    state.update_message(msg)
+    msg
+}
+
+/// Parse a multi-line NMEA 0183 stream (`\n` or `\r\n` separated) into `state`, returning sentences parsed.
+pub fn NmeaState.update_stream(mut state: NmeaState, stream: [u8]) -> u64 fails { NmeaAisError } {
+    let at: u64 = 0u64
+    let n: u64 = stream.len()
+    let count: u64 = 0u64
+    while at < n {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(stream, mut at)
+        if end > start {
+            let _ = state.update_bytes(stream[start..end])?
+            count = count + 1u64
+        }
+    }
+    count
+}

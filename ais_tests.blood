@@ -1,0 +1,309 @@
+/// Comprehensive ITU-R M.1371-5 AIS tests: 6-bit armor codec, `BitReader`/`BitWriter`,
+/// `!AIVDM`/`!AIVDO` framing, real-world test vectors for Types 1, 2, 3, 4, 5 (2-fragment),
+/// 18, 19, 21 (with name extension), 24 (Part A & Part B, vessel + auxiliary craft),
+/// multi-fragment `AisReassembler` interleaving/eviction/errors, and encode->decode round-trips.
+namespace nmea_ais
+
+test "AIS 6-bit armor: all 64 symbols round-trip and reject invalid gap bytes" {
+    for v in 0u8..64u8 {
+        let ch: u8 = encode_armor_sixbit(v)
+        assert decode_armor_byte(ch) == v
+    }
+    // Invalid ranges: <48, 88..=95 ('X'..'_'), >=120 ('x'..)
+    assert decode_armor_byte(47u8) == 255u8
+    assert decode_armor_byte(88u8) == 255u8
+    assert decode_armor_byte(95u8) == 255u8
+    assert decode_armor_byte(120u8) == 255u8
+
+    let bad: Result<(Vec<u8>, u64), NmeaAisError> = try decode_ais_armored("177X", 0u8)
+    assert bad == .Err(.InvalidArmorByte { byte: 88u8, at: 3u64 })
+}
+
+test "AIS Type 1 (Class A Position Report): real gpsd vectors with negative lon and negative ROT" {
+    // Vector 1: MMSI 477553000, Moored, Seattle (-122.345833, 47.582833)
+    let m1: AisMessage = parse_ais_sentence("!AIVDM,1,1,,B,177KQJ5000G?tO`K>RA1wUbN0TKH,0*5C")?
+    assert m1.msg_type() == 1u8 && m1.mmsi() == 477_553_000u32
+    let .ClassAPosition(p1) = m1 else { assert false; return }
+    assert p1.nav_status == .Moored
+    assert p1.rot_raw == 0i8
+    assert p1.sog_knots == .Some(0.0)
+    assert !p1.accuracy
+    let .Some(lon1) = p1.longitude else { assert false; return }
+    let .Some(lat1) = p1.latitude else { assert false; return }
+    assert (lon1 - (-122.34583333333333)).abs() < 1.0e-7
+    assert (lat1 - 47.58283333333333).abs() < 1.0e-7
+    let .Some(cog1) = p1.cog_deg else { assert false; return }
+    assert (cog1 - 51.0).abs() < 1.0e-6
+    assert p1.true_heading_deg == .Some(181u16)
+    assert p1.timestamp == 15u8
+
+    // Vector 2: MMSI 265547250, UnderWayUsingEngine, ROT = -8, SOG 13.9 kn, Gothenburg
+    let p2: AisClassAPosition = parse_ais_class_a("!AIVDM,1,1,,A,13u?etPv2;0n:dDPwUM1U1Cb069D,0*24")?
+    assert p2.msg_type == 1u8 && p2.mmsi == 265_547_250u32
+    assert p2.nav_status == .UnderWayUsingEngine
+    assert p2.rot_raw == -8i8
+    let .Some(rot_dpm) = p2.rot_deg_per_min else { assert false; return }
+    assert rot_dpm < -2.8 && rot_dpm > -2.9
+    let .Some(sog2) = p2.sog_knots else { assert false; return }
+    assert (sog2 - 13.9).abs() < 1.0e-6
+    let .Some(lon2) = p2.longitude else { assert false; return }
+    let .Some(lat2) = p2.latitude else { assert false; return }
+    assert (lon2 - 11.832976666666667).abs() < 1.0e-7
+    assert (lat2 - 57.66035333333333).abs() < 1.0e-7
+    let .Some(cog2) = p2.cog_deg else { assert false; return }
+    assert (cog2 - 40.4).abs() < 1.0e-6
+    assert p2.true_heading_deg == .Some(41u16)
+    assert p2.timestamp == 53u8
+}
+
+test "AIS Types 2 and 3 (Class A Assigned / Response) and !AIVDO own-vessel round-trip" {
+    for msg_t in [2u8, 3u8] {
+        let w: BitWriter = BitWriter.new()
+        w.write_u64(6u64, msg_t.to_u64())?
+        w.write_u64(2u64, 1u64)?                    // repeat
+        w.write_u64(30u64, 710_012_345u64)?         // Brazilian MMSI
+        w.write_u64(4u64, 8u64)?                    // UnderWaySailing
+        w.write_i32(8u64, -128i32)?                 // ROT not available
+        w.write_u64(10u64, 125u64)?                 // SOG = 12.5 kn
+        w.write_bool(true)?                         // high accuracy
+        w.write_i32(28u64, -27_790_000i32)?         // lon ~ -46.316667 deg (Santos)
+        w.write_i32(27u64, -14_370_000i32)?         // lat ~ -23.95 deg
+        w.write_u64(12u64, 2154u64)?                // COG 215.4
+        w.write_u64(9u64, 216u64)?                  // true heading 216
+        w.write_u64(6u64, 42u64)?                   // timestamp 42
+        w.write_u64(2u64, 1u64)?                    // maneuver
+        w.write_u64(3u64, 0u64)?                    // spare
+        w.write_bool(true)?                         // RAIM
+        w.write_u64(19u64, 0x12345u64)?             // radio status
+
+        let (armored, fill) = w.to_armored()?
+        assert fill == 0u8
+        let sentence: str = format_aivdm(armored, fill, 1u8, 1u8, .None, 65u8, true)?
+        let frame: AisSentence = parse_ais_sentence_frame(sentence)?
+        assert frame.own_vessel
+
+        let decoded: AisMessage = parse_ais_sentence(sentence)?
+        let .ClassAPosition(p) = decoded else { assert false; return }
+        assert p.msg_type == msg_t && p.repeat == 1u8 && p.mmsi == 710_012_345u32
+        assert p.nav_status == .UnderWaySailing
+        assert p.rot_raw == -128i8 && p.rot_deg_per_min == .None
+        assert p.sog_knots == .Some(12.5) && p.accuracy && p.raim
+        let .Some(lon) = p.longitude else { assert false; return }
+        let .Some(lat) = p.latitude else { assert false; return }
+        assert (lon - (-27_790_000.0 / 600_000.0)).abs() < 1.0e-9
+        assert (lat - (-14_370_000.0 / 600_000.0)).abs() < 1.0e-9
+        assert p.cog_deg == .Some(215.4) && p.true_heading_deg == .Some(216u16)
+        assert p.radio_status == 0x12345u32
+    }
+}
+
+test "AIS Type 4 (Base Station Report): real vector" {
+    let m: AisMessage = parse_ais_sentence("!AIVDM,1,1,,A,403OviQuMGCqWrRO9>E6fE700@GO,0*4D")?
+    assert m.msg_type() == 4u8
+    let .BaseStation(b) = m else { assert false; return }
+    assert b.mmsi == 3_669_702u32
+    assert b.year == .Some(2007u16)
+    assert b.month == .Some(5u8)
+    assert b.day == .Some(14u8)
+    assert b.hour == .Some(19u8)
+    assert b.minute == .Some(57u8)
+    assert b.second == .Some(39u8)
+    assert b.accuracy
+    let .Some(lon) = b.longitude else { assert false; return }
+    let .Some(lat) = b.latitude else { assert false; return }
+    assert (lon - (-76.35236166666667)).abs() < 1.0e-7
+    assert (lat - 36.883766666666666).abs() < 1.0e-7
+    assert b.epfd_type == 7u8
+}
+
+test "AIS Type 5 (Static & Voyage Data): real 2-fragment reassembly via AisReassembler" {
+    let reasm: AisReassembler = AisReassembler.new()
+    let f1: AisFeedResult = reasm.feed_str("!AIVDM,2,1,3,B,55?MbV02;H;s<HtKR20EHE:0@T4@Dn2222222216L961O5Gf0NSQEp6ClRp8,0*1D")?
+    assert f1 == .Incomplete { frag_num: 1u8, frag_count: 2u8 }
+    assert reasm.pending_count() == 1u64
+
+    // Interleaved single-fragment Type 1 on channel A must not disturb pending Type 5 on channel B
+    let inter: AisFeedResult = reasm.feed_str("!AIVDM,1,1,,A,13u?etPv2;0n:dDPwUM1U1Cb069D,0*24")?
+    assert inter is .Complete(_)
+    assert reasm.pending_count() == 1u64
+
+    let f2: AisFeedResult = reasm.feed_str("!AIVDM,2,2,3,B,88888888880,2*24")?
+    assert reasm.pending_count() == 0u64
+    let .Complete(msg) = f2 else { assert false; return }
+    assert msg.msg_type() == 5u8
+    let .StaticVoyage(v) = msg else { assert false; return }
+    assert v.mmsi == 351_759_000u32
+    assert v.ais_version == 0u8
+    assert v.imo == 9_134_270u32
+    assert v.callsign == "3FOF8"
+    assert v.vessel_name == "EVER DIADEM"
+    assert v.ship_type == 70u8
+    assert v.dim_a == 225u16 && v.dim_b == 70u16 && v.dim_c == 1u8 && v.dim_d == 31u8
+    assert v.epfd_type == 1u8
+    assert v.eta_month == .Some(5u8) && v.eta_day == .Some(15u8)
+    assert v.eta_hour == .Some(14u8) && v.eta_minute == .Some(0u8)
+    assert (v.draught_m - 12.2).abs() < 1.0e-6
+    assert v.destination == "NEW YORK"
+    assert v.dte_ready
+}
+
+test "AIS Type 18 (Class B Position Report) and Type 19 (Extended Class B) round-trip" {
+    // Real Type 18 vector
+    let m18: AisMessage = parse_ais_sentence("!AIVDM,1,1,,B,B52K>;h00Fc>jpUlNV@ikwpUoP06,0*4F")?
+    assert m18.msg_type() == 18u8
+    let .ClassBPosition(b18) = m18 else { assert false; return }
+    assert b18.mmsi == 338_087_471u32
+    let .Some(sog18) = b18.sog_knots else { assert false; return }
+    assert (sog18 - 0.1).abs() < 1.0e-6
+    let .Some(lon18) = b18.longitude else { assert false; return }
+    let .Some(lat18) = b18.latitude else { assert false; return }
+    assert (lon18 - (-74.07213166666666)).abs() < 1.0e-7
+    assert (lat18 - 40.68454).abs() < 1.0e-7
+    assert b18.true_heading_deg == .None // 511 -> None
+    assert b18.timestamp == 49u8
+
+    // Encode & multi-fragment round-trip for Type 19 (312 bits -> 52 armored chars)
+    let w: BitWriter = BitWriter.new()
+    w.write_u64(6u64, 19u64)?
+    w.write_u64(2u64, 0u64)?
+    w.write_u64(30u64, 366_999_111u64)?
+    w.write_u64(8u64, 0u64)?
+    w.write_u64(10u64, 84u64)?             // 8.4 kn
+    w.write_bool(true)?
+    w.write_i32(28u64, -73_420_000i32)?    // lon
+    w.write_i32(27u64, 22_680_000i32)?     // lat
+    w.write_u64(12u64, 1234u64)?           // COG 123.4
+    w.write_u64(9u64, 125u64)?             // heading 125
+    w.write_u64(6u64, 18u64)?              // ts
+    w.write_u64(4u64, 0u64)?               // regional
+    w.write_sixbit_ascii(20u64, "ATLANTIC EXPLORER")?
+    w.write_u64(8u64, 37u64)?              // pleasure craft
+    w.write_u64(9u64, 12u64)?
+    w.write_u64(9u64, 8u64)?
+    w.write_u64(6u64, 3u64)?
+    w.write_u64(6u64, 3u64)?
+    w.write_u64(4u64, 1u64)?               // GPS
+    w.write_bool(true)?                    // RAIM
+    w.write_bool(false)?                   // DTE ready (0 on wire)
+    w.write_bool(false)?                   // assigned
+    w.write_u64(4u64, 0u64)?               // spare
+    assert w.bit_len == 312u64
+
+    let (armored, fill) = w.to_armored()?
+    let frags: Vec<str> = format_aivdm_fragments(armored, fill, 7u8, 66u8, false, 30u64)?
+    assert frags.len() == 2u64
+
+    let reasm: AisReassembler = AisReassembler.new()
+    let r1: AisFeedResult = reasm.feed_str(frags[0u64])?
+    assert r1 == .Incomplete { frag_num: 1u8, frag_count: 2u8 }
+    let r2: AisFeedResult = reasm.feed_str(frags[1u64])?
+    let .Complete(.ClassBExtended(e19)) = r2 else { assert false; return }
+    assert e19.mmsi == 366_999_111u32
+    assert e19.vessel_name == "ATLANTIC EXPLORER"
+    assert e19.ship_type == 37u8
+    assert e19.dim_a == 12u16 && e19.dim_b == 8u16 && e19.dim_c == 3u8 && e19.dim_d == 3u8
+    assert e19.dte_ready && e19.raim
+}
+
+test "AIS Type 21 (Aid-to-Navigation with Name Extension) round-trip" {
+    let w: BitWriter = BitWriter.new()
+    w.write_u64(6u64, 21u64)?
+    w.write_u64(2u64, 0u64)?
+    w.write_u64(30u64, 993_672_072u64)?
+    w.write_u64(5u64, 14u64)?              // Starboard hand mark
+    w.write_sixbit_ascii(20u64, "SANTOS CHANNEL BUOY ")?
+    w.write_bool(true)?
+    w.write_i32(28u64, -27_780_000i32)?
+    w.write_i32(27u64, -14_400_000i32)?
+    w.write_u64(9u64, 5u64)?
+    w.write_u64(9u64, 5u64)?
+    w.write_u64(6u64, 5u64)?
+    w.write_u64(6u64, 5u64)?
+    w.write_u64(4u64, 7u64)?               // Surveyed
+    w.write_u64(6u64, 30u64)?
+    w.write_bool(false)?                   // on-position
+    w.write_u64(8u64, 0u64)?
+    w.write_bool(true)?                    // RAIM
+    w.write_bool(true)?                    // virtual AtoN
+    w.write_bool(false)?                   // assigned
+    w.write_u64(1u64, 0u64)?               // spare
+    // Name extension (6 chars = 36 bits)
+    w.write_sixbit_ascii(6u64, "NO. 04")?
+
+    let (armored, fill) = w.to_armored()?
+    let frags: Vec<str> = format_aivdm_fragments(armored, fill, 2u8, 65u8, false, 40u64)?
+    assert frags.len() == 2u64
+
+    let reasm: AisReassembler = AisReassembler.new()
+    let _ = reasm.feed_str(frags[0u64])?
+    let res: AisFeedResult = reasm.feed_str(frags[1u64])?
+    let .Complete(.AidToNav(a21)) = res else { assert false; return }
+    assert a21.mmsi == 993_672_072u32
+    assert a21.aid_type == 14u8
+    assert a21.name == "SANTOS CHANNEL BUOY NO. 04"
+    assert a21.virtual_aid && a21.raim && !a21.off_position
+}
+
+test "AIS Type 24 (Static Data Report Part A, Part B, and Auxiliary Craft Mothership MMSI)" {
+    // Real Type 24 Part A
+    let ma: AisMessage = parse_ais_sentence("!AIVDM,1,1,,A,H42O55i18tMET00000000000000,2*6D")?
+    let .StaticDataPartA(pa) = ma else { assert false; return }
+    assert pa.mmsi == 271_041_815u32 && pa.vessel_name == "PROGUY"
+
+    // Real Type 24 Part B
+    let mb: AisMessage = parse_ais_sentence("!AIVDM,1,1,,A,H42O55lti4hhhilD3nink000?050,0*40")?
+    let .StaticDataPartB(pb) = mb else { assert false; return }
+    assert pb.mmsi == 271_041_815u32
+    assert pb.ship_type == 60u8
+    assert pb.vendor_id == "1D00014"
+    assert pb.callsign == "TC6163"
+    assert pb.dim_a == 0u16 && pb.dim_b == 15u16 && pb.dim_c == 0u8 && pb.dim_d == 5u8
+    assert pb.mothership_mmsi == .None
+
+    // Auxiliary craft (98xxxxxxx MMSI) carries mothership MMSI instead of dimensions
+    let w: BitWriter = BitWriter.new()
+    w.write_u64(6u64, 24u64)?
+    w.write_u64(2u64, 0u64)?
+    w.write_u64(30u64, 982_345_678u64)?    // auxiliary craft MMSI
+    w.write_u64(2u64, 1u64)?               // Part B
+    w.write_u64(8u64, 52u64)?              // Tug
+    w.write_sixbit_ascii(7u64, "GARMIN1")?
+    w.write_sixbit_ascii(7u64, "AUX01")?
+    w.write_u64(30u64, 234_567_890u64)?    // mothership MMSI
+    w.write_u64(6u64, 0u64)?               // spare
+    let (armored, fill) = w.to_armored()?
+    let sent: str = format_aivdm(armored, fill, 1u8, 1u8, .None, 65u8, false)?
+    let m_aux: AisMessage = parse_ais_sentence(sent)?
+    let .StaticDataPartB(p_aux) = m_aux else { assert false; return }
+    assert p_aux.mothership_mmsi == .Some(234_567_890u32)
+    assert p_aux.callsign == "AUX01" && p_aux.vendor_id == "GARMIN1"
+}
+
+test "AIS error paths: out-of-order fragments, bad fill bits, truncated payload, unsupported type" {
+    let reasm: AisReassembler = AisReassembler.new()
+
+    // Fragment 2/2 without fragment 1/2
+    let e_orphan: Result<AisFeedResult, NmeaAisError> = try reasm.feed_str("!AIVDM,2,2,3,B,88888888880,2*24")
+    assert e_orphan is .Err(.InvalidFragment { .. })
+
+    // Non-final fragment with non-zero fill bits must be rejected
+    let bad_fb: str = format_aivdm("55?MbV02", 2u8, 2u8, 1u8, .Some(1u8), 65u8, false)?
+    let e_fb: Result<AisFeedResult, NmeaAisError> = try reasm.feed_str(bad_fb)
+    assert e_fb == .Err(.InvalidFillBits { fill_bits: 2u8 })
+
+    // Truncated Type 1 payload
+    let short_s: str = format_aivdm("177KQJ5000", 0u8, 1u8, 1u8, .None, 65u8, false)?
+    let e_trunc: Result<AisMessage, NmeaAisError> = try parse_ais_sentence(short_s)
+    assert e_trunc is .Err(.TruncatedBitPayload { .. })
+
+    // Unsupported AIS message type (Type 27)
+    let w27: BitWriter = BitWriter.new()
+    w27.write_u64(6u64, 27u64)?
+    w27.write_u64(2u64, 0u64)?
+    w27.write_u64(30u64, 123_456_789u64)?
+    w27.write_u64(58u64, 0u64)?
+    let (a27, f27) = w27.to_armored()?
+    let s27: str = format_aivdm(a27, f27, 1u8, 1u8, .None, 65u8, false)?
+    let e_unsup: Result<AisMessage, NmeaAisError> = try parse_ais_sentence(s27)
+    assert e_unsup == .Err(.UnsupportedAisType { msg_type: 27u8 })
+}

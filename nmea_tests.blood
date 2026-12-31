@@ -1,0 +1,392 @@
+/// Comprehensive unit tests for NMEA 0183 framing, SIMD XOR checksum, all 14 sentence parsers
+/// (GGA, RMC, GSA, GSV, GLL, VTG, ZDA, HDT, HDM, MWV, DBT, DPT, ROT, TXT), `NmeaState` stream
+/// aggregation, `format_nmea_sentence`, and strict error handling.
+namespace nmea_ais
+
+priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+test "checksum: SIMD u8x16 matches scalar across lengths 0..96 and real sentences" {
+    assert nmea_checksum("") == 0u8
+    assert nmea_checksum("A") == 65u8
+    // Known GPSD / AeroRust/nmea vectors
+    assert nmea_checksum("GPGGA,092750.000,5321.6802,N,00630.3372,W,1,8,1.03,61.7,M,55.2,M,,") == 0x76u8
+    assert nmea_checksum("GPRMC,225446.33,A,4916.45,N,12311.12,W,000.5,054.7,191194,020.3,E,A") == 0x2Bu8
+    assert nmea_checksum("GPGSA,A,3,,,,,,16,18,,22,24,,,3.6,2.1,2.2") == 0x3Cu8
+    assert nmea_checksum("GPZDA,160012.71,11,03,2004,-1,00") == 0x7Du8
+    assert nmea_checksum("AIVDM,1,1,,B,177KQJ5000G?tO`K>RA1wUbN0TKH,0") == 0x5Cu8
+
+    // Check lengths spanning SIMD boundaries (15, 16, 17, 31, 32, 33, 63, 64, 80)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(96u64)
+    let expected: u8 = 0u8
+    for i in 0u64..96u64 {
+        let ch: u8 = (33u64 + (i * 7u64) % 90u64).to_u8()
+        buf.push(ch)
+        expected = expected ^ ch
+        assert nmea_checksum(buf.view_of()) == expected
+    }
+}
+
+test "GGA: full GPS fix, negative hemispheres, lowercase hex, CRLF, and empty fields" {
+    let g: GgaData = parse_gga("$$GPGGA,092750.000,5321.6802,N,00630.3372,W,1,8,1.03,61.7,M,55.2,M,,*76\r\n")?
+    assert g.talker.to_str() == "GP"
+    let .Some(t) = g.fix_time else { assert false; return }
+    assert t.hour == 9u8 && t.minute == 27u8 && t.second == 50u8 && t.nanosecond == 0u32
+    assert g.fix_quality == .Gps
+    assert g.fix_quality.is_valid()
+    assert g.fix_quality.code() == 1u8
+    let .Some(lat) = g.latitude else { assert false; return }
+    let .Some(lon) = g.longitude else { assert false; return }
+    assert approx_f64(lat, 53.0 + 21.6802 / 60.0, 1.0e-12)
+    assert approx_f64(lon, -(6.0 + 30.3372 / 60.0), 1.0e-12)
+    assert g.num_satellites == .Some(8u32)
+    let .Some(hdop) = g.hdop else { assert false; return }
+    let .Some(alt) = g.altitude_m else { assert false; return }
+    let .Some(geoid) = g.geoid_separation_m else { assert false; return }
+    assert approx_f32(hdop, 1.03f32, 1.0e-5f32)
+    assert approx_f32(alt, 61.7f32, 1.0e-4f32)
+    assert approx_f32(geoid, 55.2f32, 1.0e-4f32)
+    assert g.dgps_age_s == .None
+    assert g.dgps_station_id == .None
+
+    // Lowercase checksum + subsecond nanos + Southern/Eastern hemisphere + DGPS fields
+    let g_s: str = format_nmea_sentence("GNGGA,123519.376,2333.0312,S,04637.9990,W,4,14,0.72,760.5,M,-3.4,M,1.2,0123")?
+    let g2: GgaData = parse_gga(g_s)?
+    assert g2.talker.to_str() == "GN"
+    assert g2.fix_quality == .Rtk
+    let .Some(t2) = g2.fix_time else { assert false; return }
+    assert t2.millisecond() == 376u16 && t2.nanosecond == 376_000_000u32
+    let .Some(lat2) = g2.latitude else { assert false; return }
+    let .Some(lon2) = g2.longitude else { assert false; return }
+    assert approx_f64(lat2, -(23.0 + 33.0312 / 60.0), 1.0e-12)
+    assert approx_f64(lon2, -(46.0 + 37.9990 / 60.0), 1.0e-12)
+    assert g2.dgps_station_id == .Some(123u16)
+    let .Some(age) = g2.dgps_age_s else { assert false; return }
+    assert approx_f32(age, 1.2f32, 1.0e-5f32)
+
+    // All optional fields empty (AeroRust/nmea vector)
+    let g_empty: GgaData = parse_gga(r"$GPGGA,,,,,,0,,,,,,,,*66")?
+    assert g_empty.fix_time == .None
+    assert g_empty.latitude == .None
+    assert g_empty.longitude == .None
+    assert g_empty.fix_quality == .Invalid
+    assert g_empty.num_satellites == .None
+    assert g_empty.hdop == .None
+    assert g_empty.altitude_m == .None
+    assert g_empty.geoid_separation_m == .None
+
+    // Lowercase hex checksum accepted
+    let g_low: GgaData = parse_gga(r"$GPGGA,133605.0,5521.75946,N,03731.93769,E,0,00,,,M,,M,,*4f")?
+    assert g_low.fix_quality == .Invalid
+    assert g_low.num_satellites == .Some(0u32)
+}
+
+test "RMC: pre-2.3, v2.3, v4.1 nav status, warning status, and 1983..2082 year pivot" {
+    // v2.3 full
+    let r1: RmcData = parse_rmc(r"$GPRMC,225446.33,A,4916.45,N,12311.12,W,000.5,054.7,191194,020.3,E,A*2B")?
+    assert r1.status == .Autonomous
+    assert r1.status.is_valid()
+    let .Some(t1) = r1.fix_time else { assert false; return }
+    assert t1 == UtcTime { hour: 22u8, minute: 54u8, second: 46u8, nanosecond: 330_000_000u32 }
+    let .Some(d1) = r1.fix_date else { assert false; return }
+    assert d1 == UtcDate { year: 1994u16, month: 11u8, day: 19u8 }
+    let .Some(lat1) = r1.latitude else { assert false; return }
+    let .Some(lon1) = r1.longitude else { assert false; return }
+    assert approx_f64(lat1, 49.0 + 16.45 / 60.0, 1.0e-12)
+    assert approx_f64(lon1, -(123.0 + 11.12 / 60.0), 1.0e-12)
+    let .Some(sog1) = r1.speed_knots else { assert false; return }
+    let .Some(cog1) = r1.true_course_deg else { assert false; return }
+    let .Some(mag1) = r1.magnetic_variation_deg else { assert false; return }
+    assert approx_f32(sog1, 0.5f32, 1.0e-5f32)
+    assert approx_f32(cog1, 54.7f32, 1.0e-4f32)
+    assert approx_f32(mag1, 20.3f32, 1.0e-4f32)
+    assert r1.faa_mode == .Some(.Autonomous)
+    assert r1.nav_status == .None
+
+    // Pre-2.3 (11 fields, no FAA mode)
+    let r2: RmcData = parse_rmc(r"$GPRMC,225446.33,A,4916.45,N,12311.12,W,000.5,054.7,191194,020.3,E*46")?
+    assert r2.faa_mode == .None
+    assert r2.nav_status == .None
+
+    // Warning status, most fields empty
+    let r3: RmcData = parse_rmc(r"$GPRMC,,V,,,,,,,,,,N*53")?
+    assert r3.status == .Invalid
+    assert !r3.status.is_valid()
+    assert r3.latitude == .None
+    assert r3.fix_date == .None
+    assert r3.faa_mode == .Some(.DataNotValid)
+
+    // GNRMC with missing course and magnetic variation
+    let r4: RmcData = parse_rmc(r"$GNRMC,001031.00,A,4404.13993,N,12118.86023,W,0.146,,100117,,,A*7B")?
+    assert r4.talker.to_str() == "GN"
+    assert r4.fix_date == .Some(UtcDate { year: 2017u16, month: 1u8, day: 10u8 })
+    assert r4.true_course_deg == .None
+    assert r4.magnetic_variation_deg == .None
+
+    // NMEA 4.1 full (with West magnetic variation and NavStatus)
+    let r5: RmcData = parse_rmc(r"$GPRMC,225207.376,A,5232.067,N,01325.658,E,038.9,324.5,011122,005.5,W,M,E*7A")?
+    assert r5.faa_mode == .Some(.Manual)
+    assert r5.nav_status == .Some(.Estimated)
+    let .Some(mag5) = r5.magnetic_variation_deg else { assert false; return }
+    assert approx_f32(mag5, -5.5f32, 1.0e-4f32)
+}
+
+test "GSA: standard GPS, BeiDou, GNGSA NMEA 4.1 system ID, no-fix short form, and mismatch rejection" {
+    let g1: GsaData = parse_gsa(r"$GPGSA,A,3,,,,,,16,18,,22,24,,,3.6,2.1,2.2*3C")?
+    assert g1.selection_mode == .Automatic
+    assert g1.fix_mode == .Fix3D
+    assert g1.prn_count == 4u8
+    assert g1.prn_at(0u64) == .Some(16u32)
+    assert g1.prn_at(1u64) == .Some(18u32)
+    assert g1.prn_at(2u64) == .Some(22u32)
+    assert g1.prn_at(3u64) == .Some(24u32)
+    assert g1.prn_at(4u64) == .None
+    assert g1.system == .Some(.Gps)
+    let .Some(pdop) = g1.pdop else { assert false; return }
+    let .Some(hdop) = g1.hdop else { assert false; return }
+    let .Some(vdop) = g1.vdop else { assert false; return }
+    assert approx_f32(pdop, 3.6f32, 1.0e-4f32)
+    assert approx_f32(hdop, 2.1f32, 1.0e-4f32)
+    assert approx_f32(vdop, 2.2f32, 1.0e-4f32)
+
+    // BeiDou talker
+    let g2: GsaData = parse_gsa(r"$BDGSA,A,3,214,,,,,,,,,,,,1.8,1.1,1.4*18")?
+    assert g2.system == .Some(.Beidou)
+    assert g2.prn_count == 1u8 && g2.prns[0u64] == 214u32
+
+    // NMEA 4.1 trailing System ID (1 = GPS, 4 = BeiDou)
+    let g3: GsaData = parse_gsa(r"$GNGSA,A,3,23,02,27,10,08,,,,,,,,3.45,1.87,2.89,1*01")?
+    assert g3.system == .Some(.Gps)
+    assert g3.prn_count == 5u8
+
+    let g4: GsaData = parse_gsa(r"$GNGSA,A,3,,,,,,,,,,,,,3.45,1.87,2.89,4*0B")?
+    assert g4.system == .Some(.Beidou)
+    assert g4.prn_count == 0u8
+
+    // Short SiRF no-fix form and GNGSA empty DOP with system ID
+    let g5: GsaData = parse_gsa(r"$GPGSA,A,1,,,,*32")?
+    assert g5.fix_mode == .NoFix && g5.pdop == .None && g5.prn_count == 0u8
+
+    let g6: GsaData = parse_gsa(r"$GNGSA,A,1,,,,,,,,,,,,,,,,1*1D")?
+    assert g6.fix_mode == .NoFix && g6.system == .Some(.Gps) && g6.pdop == .None
+
+    // Conflict between GP talker (GPS) and trailing System ID 3 (Galileo) must fail
+    let bad: Result<GsaData, NmeaAisError> = try parse_gsa(r"$GPGSA,A,3,,,,,,,,,,,,3.6,2.1,2.2,3*07")
+    assert bad == .Err(.SystemIdMismatch)
+}
+
+test "GSV: GPS, GLONASS, Galileo, partial final message, empty fields, decimal values, and NMEA 4.10 signal ID" {
+    let v1: GsvData = parse_gsv(r"$GPGSV,2,1,08,01,,083,46,02,17,308,,12,07,344,39,14,22,228,*75")?
+    assert v1.gnss == .Gps
+    assert v1.total_msgs == 2u16 && v1.msg_num == 1u16 && v1.sats_in_view == 8u16
+    assert v1.signal_id == .None
+    let .Some(s0) = v1.sats[0u64] else { assert false; return }
+    assert s0.prn == 1u32 && s0.elevation_deg == .None
+    let .Some(az0) = s0.azimuth_deg else { assert false; return }
+    let .Some(sn0) = s0.snr_db else { assert false; return }
+    assert approx_f32(az0, 83.0f32, 1.0e-4f32) && approx_f32(sn0, 46.0f32, 1.0e-4f32)
+    let .Some(s1) = v1.sats[1u64] else { assert false; return }
+    assert s1.prn == 2u32 && s1.snr_db == .None
+
+    // GLONASS partial sentence (2 satellites)
+    let v2: GsvData = parse_gsv(r"$GLGSV,3,3,10,72,40,075,43,87,00,000,*6F")?
+    assert v2.gnss == .Glonass && v2.msg_num == 3u16
+    assert v2.sats[0u64].is_some() && v2.sats[1u64].is_some() && v2.sats[2u64].is_none()
+
+    // Decimal satellite fields + NMEA 4.10 hex Signal ID
+    let s_dec: str = format_nmea_sentence("GAGSV,6,1,24,05,13.4,30.9,26.8,16,64.7,258.8,32.2,18,67.5,83.0,31.6,08,7.7,279.8,,B")?
+    let v3: GsvData = parse_gsv(s_dec)?
+    assert v3.gnss == .Galileo
+    assert v3.signal_id == .Some(11u8)
+    let .Some(ga0) = v3.sats[0u64] else { assert false; return }
+    assert ga0.prn == 5u32 && ga0.signal_id == .Some(11u8)
+    let .Some(el0) = ga0.elevation_deg else { assert false; return }
+    assert approx_f32(el0, 13.4f32, 1.0e-4f32)
+
+    // Missing PRN tuple preserves trailing Signal ID (BG96 quirk)
+    let v4: GsvData = parse_gsv(r"$GLGSV,1,1,01,,,,26.9,1*6A")?
+    assert v4.gnss == .Glonass && v4.signal_id == .Some(1u8)
+    assert v4.sats[0u64].is_none()
+}
+
+test "GLL, VTG, ZDA: all standard and optional variants" {
+    // GLL NMEA 2.3 full
+    let gll1: GllData = parse_gll(r"$GPGLL,5107.0013414,N,11402.3279144,W,205412.00,A,A*73")?
+    assert gll1.valid && gll1.faa_mode == .Some(.Autonomous)
+    let .Some(glat) = gll1.latitude else { assert false; return }
+    let .Some(glon) = gll1.longitude else { assert false; return }
+    assert approx_f64(glat, 51.0 + 7.0013414 / 60.0, 1.0e-10)
+    assert approx_f64(glon, -(114.0 + 2.3279144 / 60.0), 1.0e-10)
+    assert gll1.fix_time == .Some(UtcTime { hour: 20u8, minute: 54u8, second: 12u8, nanosecond: 0u32 })
+
+    // GLL pre-NMEA 2.3 (no FAA mode) and empty coordinates
+    let gll2: GllData = parse_gll(r"$GPGLL,4916.45,N,12311.12,W,225444,A*31")?
+    assert gll2.valid && gll2.faa_mode == .None
+    let gll3: GllData = parse_gll(r"$GNGLL,,,,,,V,N*7A")?
+    assert !gll3.valid && gll3.latitude == .None && gll3.fix_time == .None
+
+    // VTG with knots, kph, and FAA mode
+    let vtg1: VtgData = parse_vtg(r"$GPVTG,054.7,T,034.4,M,005.5,N,010.2,K*48")?
+    let .Some(vt) = vtg1.true_track_deg else { assert false; return }
+    let .Some(vm) = vtg1.magnetic_track_deg else { assert false; return }
+    let .Some(vk) = vtg1.speed_knots else { assert false; return }
+    let .Some(vkph) = vtg1.speed_kph else { assert false; return }
+    assert approx_f32(vt, 54.7f32, 1.0e-4f32)
+    assert approx_f32(vm, 34.4f32, 1.0e-4f32)
+    assert approx_f32(vk, 5.5f32, 1.0e-4f32)
+    assert approx_f32(vkph, 10.2f32, 1.0e-4f32)
+    assert vtg1.speed_over_ground_knots() == .Some(vk)
+
+    // VTG with only kph -> fallback conversion to knots
+    let vtg_kph_s: str = format_nmea_sentence("GNVTG,180.0,T,,M,,N,18.52,K,A")?
+    let vtg2: VtgData = parse_vtg(vtg_kph_s)?
+    assert vtg2.faa_mode == .Some(.Autonomous)
+    let .Some(sog_conv) = vtg2.speed_over_ground_knots() else { assert false; return }
+    assert approx_f32(sog_conv, 10.0f32, 1.0e-3f32)
+
+    // ZDA full + negative zone inheritance + empty
+    let zda1: ZdaData = parse_zda(r"$GPZDA,160012.71,11,03,2004,-1,00*7D")?
+    assert zda1.utc_time == .Some(UtcTime { hour: 16u8, minute: 0u8, second: 12u8, nanosecond: 710_000_000u32 })
+    assert zda1.utc_date() == .Some(UtcDate { year: 2004u16, month: 3u8, day: 11u8 })
+    assert zda1.local_zone_hours == .Some(-1i8)
+    assert zda1.local_zone_minutes == .Some(0i8)
+
+    let zda2: ZdaData = parse_zda(r"$GPZDA,,,,,-1,5*61")?
+    assert zda2.local_zone_hours == .Some(-1i8) && zda2.local_zone_minutes == .Some(-5i8)
+
+    let zda3: ZdaData = parse_zda(r"$GPZDA,,,,,,*48")?
+    assert zda3.utc_time == .None && zda3.utc_date() == .None
+}
+
+test "maritime sentences: HDT, HDM, MWV, DBT, DPT, ROT, and TXT" {
+    let hdt: HdtData = parse_hdt(r"$HEHDT,341.8,T*21")?
+    let .Some(h_t) = hdt.heading_true_deg else { assert false; return }
+    assert approx_f32(h_t, 341.8f32, 1.0e-4f32)
+
+    let hdm_s: str = format_nmea_sentence("HCHDM,238.5,M")?
+    let hdm: HdmData = parse_hdm(hdm_s)?
+    let .Some(h_m) = hdm.heading_magnetic_deg else { assert false; return }
+    assert approx_f32(h_m, 238.5f32, 1.0e-4f32)
+
+    let mwv: MwvData = parse_mwv(r"$WIMWV,041.1,R,01.0,N,A*16")?
+    assert mwv.valid && mwv.reference == .Some(.Relative) && mwv.speed_unit == .Some(.Knots)
+    let .Some(wa) = mwv.wind_angle_deg else { assert false; return }
+    let .Some(ws) = mwv.wind_speed else { assert false; return }
+    assert approx_f32(wa, 41.1f32, 1.0e-4f32) && approx_f32(ws, 1.0f32, 1.0e-4f32)
+
+    let dbt_s: str = format_nmea_sentence("SDDBT,32.8,f,10.0,M,5.5,F")?
+    let dbt: DbtData = parse_dbt(dbt_s)?
+    let .Some(df) = dbt.depth_feet else { assert false; return }
+    let .Some(dm) = dbt.depth_meters else { assert false; return }
+    let .Some(dfa) = dbt.depth_fathoms else { assert false; return }
+    assert approx_f64(df, 32.8, 1.0e-9) && approx_f64(dm, 10.0, 1.0e-9) && approx_f64(dfa, 5.5, 1.0e-9)
+
+    let dpt: DptData = parse_dpt(r"$SDDPT,18.7,0.5,2.0*6C")?
+    let .Some(d_m) = dpt.depth_meters else { assert false; return }
+    let .Some(d_o) = dpt.offset_meters else { assert false; return }
+    let .Some(d_r) = dpt.max_range_scale_m else { assert false; return }
+    assert approx_f64(d_m, 18.7, 1.0e-9) && approx_f64(d_o, 0.5, 1.0e-9) && approx_f64(d_r, 2.0, 1.0e-9)
+
+    // Negative keel offset in DPT is valid per NMEA 0183
+    let dpt_neg_s: str = format_nmea_sentence("SDDPT,12.4,-1.2")?
+    let dpt_neg: DptData = parse_dpt(dpt_neg_s)?
+    let .Some(neg_o) = dpt_neg.offset_meters else { assert false; return }
+    assert approx_f64(neg_o, -1.2, 1.0e-9)
+
+    let rot_s: str = format_nmea_sentence("TIROT,-12.5,A")?
+    let rot: RotData = parse_rot(rot_s)?
+    assert rot.valid
+    let .Some(rv) = rot.rate_of_turn_deg_per_min else { assert false; return }
+    assert approx_f32(rv, -12.5f32, 1.0e-4f32)
+
+    let txt: TxtData = parse_txt(r"$GNTXT,01,01,02,u-blox AG - www.u-blox.com*4E")?
+    assert txt.total_msgs == 1u8 && txt.msg_num == 1u8 && txt.severity == 2u8
+    assert txt.text() == "u-blox AG - www.u-blox.com"
+}
+
+test "NmeaState: aggregates multi-sentence GNSS and maritime stream" {
+    let stream: str = "$$GPGGA,092750.000,5321.6802,N,00630.3372,W,1,8,1.03,61.7,M,55.2,M,,*76\r\n"
+    stream.push("$$GPRMC,092750.000,A,5321.6802,N,00630.3372,W,006.2,084.4,230326,003.1,W,A*0D\n")
+    stream.push("$$GPGSA,A,3,,,,,,16,18,,22,24,,,3.6,2.1,2.2*3C\n")
+    stream.push("$$GPGSV,2,1,08,01,,083,46,02,17,308,,12,07,344,39,14,22,228,*75\n")
+    stream.push("$$HEHDT,341.8,T*21\n")
+    stream.push("$$WIMWV,041.1,R,01.0,N,A*16\n")
+    stream.push("$$SDDPT,18.7,0.5,2.0*6C\n")
+    stream.push("$$GNTXT,01,01,02,u-blox AG - www.u-blox.com*4E\n")
+
+    let st: NmeaState = NmeaState.new()
+    let count: u64 = st.update_stream(stream)?
+    assert count == 8u64
+    assert st.sentences_processed == 8u64
+    assert st.fix_date == .Some(UtcDate { year: 2026u16, month: 3u8, day: 23u8 })
+    assert st.num_satellites == .Some(8u32)
+    assert st.active_prns.len() == 4u64
+    assert st.satellites_in_view.len() == 4u64
+    let .Some(ealt) = st.ellipsoidal_altitude_m() else { assert false; return }
+    assert approx_f32(ealt, 61.7f32 + 55.2f32, 1.0e-3f32)
+    let .Some(d) = st.depth_meters else { assert false; return }
+    assert approx_f64(d, 18.7, 1.0e-9)
+    let .Some(txt) = st.last_txt else { assert false; return }
+    assert txt.text() == "u-blox AG - www.u-blox.com"
+}
+
+test "NMEA errors: checksum mismatch, invalid hex, non-ASCII, overlong, bad coords/time/date" {
+    // Bad checksum
+    let e_cs: Result<NmeaMessage, NmeaAisError> = try parse_nmea_str(r"$GPGGA,092750.000,5321.6802,N,00630.3372,W,1,8,1.03,61.7,M,55.2,M,,*77")
+    assert e_cs == .Err(.ChecksumMismatch { expected: 0x76u8, found: 0x77u8 })
+
+    // Invalid checksum hex
+    let e_hex: Result<NmeaMessage, NmeaAisError> = try parse_nmea_str(r"$HEHDT,341.8,T*ZZ")
+    assert e_hex.is_err()
+
+    // Non-ASCII byte
+    let bad_utf: Vec<u8> = std.bytes.of_str(r"$GNTXT,01,01,02,ab")
+    bad_utf.push(0xC3u8)
+    bad_utf.push(0xA9u8)
+    bad_utf.push(42u8)
+    bad_utf.push(48u8)
+    bad_utf.push(48u8)
+    let e_ascii: Result<NmeaMessage, NmeaAisError> = try parse_nmea_bytes(bad_utf.view_of())
+    assert e_ascii is .Err(.NonAscii { .. })
+
+    // Overlong sentence (> 102 bytes)
+    let long_s: str = r"$GNTXT,01,01,02,"
+    for _ in 0u64..95u64 {
+        long_s.push("A")
+    }
+    long_s.push("*00")
+    let e_len: Result<NmeaMessage, NmeaAisError> = try parse_nmea_str(long_s)
+    assert e_len is .Err(.SentenceTooLong { .. })
+
+    // Invalid latitude (> 90 deg) and minutes (>= 60)
+    let bad_lat: str = format_nmea_sentence("GPGLL,9000.001,N,01131.324,E,120000,A,A")?
+    let e_lat: Result<GllData, NmeaAisError> = try parse_gll(bad_lat)
+    assert e_lat is .Err(.ValueOutOfRange { .. })
+
+    let bad_min: str = format_nmea_sentence("GPGLL,4860.000,N,01131.324,E,120000,A,A")?
+    let e_min: Result<GllData, NmeaAisError> = try parse_gll(bad_min)
+    assert e_min is .Err(.ValueOutOfRange { .. })
+
+    // Invalid time (hour 24) and invalid leap date (29 Feb 2023)
+    let bad_time: str = format_nmea_sentence("GPGGA,240000.0,5321.6802,N,00630.3372,W,1,8,1.0,61.7,M,55.2,M,,")?
+    let e_time: Result<GgaData, NmeaAisError> = try parse_gga(bad_time)
+    assert e_time is .Err(.ValueOutOfRange { .. })
+
+    let bad_date: str = format_nmea_sentence("GPRMC,120000,A,4916.45,N,12311.12,W,0.5,54.7,290223,0.0,E,A")?
+    let e_date: Result<RmcData, NmeaAisError> = try parse_rmc(bad_date)
+    assert e_date is .Err(.ValueOutOfRange { .. })
+
+    // Valid leap date (29 Feb 2024) succeeds
+    let ok_leap: str = format_nmea_sentence("GPRMC,120000,A,4916.45,N,12311.12,W,0.5,54.7,290224,0.0,E,A")?
+    let leap_rmc: RmcData = parse_rmc(ok_leap)?
+    assert leap_rmc.fix_date == .Some(UtcDate { year: 2024u16, month: 2u8, day: 29u8 })
+
+    // Wrong parser type
+    let e_wrong: Result<RmcData, NmeaAisError> = try parse_rmc(r"$HEHDT,341.8,T*21")
+    assert e_wrong == .Err(.WrongSentenceType)
+}

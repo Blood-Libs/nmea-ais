@@ -1,0 +1,1453 @@
+/// ITU-R M.1371-5 AIS Decoder: `!AIVDM`/`!AIVDO` framing, 6-bit armored ASCII codec,
+/// `BitReader`/`BitWriter`, multi-fragment `AisReassembler`, and full typed decoding for
+/// AIS Message Types 1, 2, 3, 4, 5, 18, 19, 21, and 24 (Part A & Part B).
+namespace nmea_ais
+
+/// Maximum raw bit payload byte buffer size (`128` bytes = `1024` bits, exceeding 5-slot AIS max of `1008` bits).
+pub const MAX_AIS_BYTES: u64 = 128u64
+
+/// Maximum assembled 6-bit armored ASCII characters per multi-fragment AIS message (`170 * 6 = 1020` bits).
+pub const MAX_AIS_ARMORED_LEN: u64 = 170u64
+
+priv const REASSEMBLY_SLOTS: u64 = 16u64
+
+// --- 6-bit Armored ASCII Codec ---
+
+/// Decode one ITU-R M.1371 6-bit armored ASCII byte (`48..=87 -> 0..=39`, `96..=119 -> 40..=63`).
+/// Returns `255u8` if `b` is not a valid armored character.
+@inline(always)
+@overflow(wrap)
+pub fn decode_armor_byte(b: u8) -> u8 {
+    if b >= 48u8 && b <= 87u8 {
+        b - 48u8
+    } else if b >= 96u8 && b <= 119u8 {
+        b - 56u8
+    } else {
+        255u8
+    }
+}
+
+/// Encode a 6-bit value (`0..=63`) into its ITU-R M.1371 armored ASCII byte.
+@inline(always)
+pub fn encode_armor_sixbit(v: u8) -> u8 {
+    let m: u8 = v & 63u8
+    if m < 40u8 { m + 48u8 } else { m + 56u8 }
+}
+
+/// Decode a 6-bit armored ASCII payload into packed big-endian bytes in `dst`, returning total valid `bit_len`.
+/// Zero heap allocations.
+pub fn decode_ais_armored_into(armored: [u8], fill_bits: u8, mut dst: [u8]) -> u64 fails { NmeaAisError } {
+    if fill_bits > 5u8 {
+        fail .InvalidFillBits { fill_bits }
+    }
+    let alen: u64 = armored.len()
+    if alen == 0u64 {
+        fail .EmptyInput
+    }
+    let raw_bits: u64 = alen * 6u64
+    let fill_u64: u64 = fill_bits.to_u64()
+    if raw_bits < fill_u64 {
+        fail .InvalidFillBits { fill_bits }
+    }
+    let bit_len: u64 = raw_bits - fill_u64
+    let byte_len: u64 = (bit_len + 7u64) / 8u64
+    if dst.len() < byte_len {
+        fail .BufferTooSmall { needed: byte_len, available: dst.len() }
+    }
+
+    let acc: u32 = 0u32
+    let acc_bits: u32 = 0u32
+    let out_i: u64 = 0u64
+
+    for i in 0u64..alen {
+        let b: u8 = armored[i]
+        let sextet: u8 = decode_armor_byte(b)
+        if sextet == 255u8 {
+            fail .InvalidArmorByte { byte: b, at: i }
+        }
+        acc = (acc << 6u32) | sextet.to_u32()
+        acc_bits = acc_bits + 6u32
+        while acc_bits >= 8u32 && out_i < byte_len {
+            let shift: u32 = acc_bits - 8u32
+            dst[out_i] = ((acc >> shift) & 255u32).to_u8()
+            out_i = out_i + 1u64
+            acc_bits = shift
+        }
+    }
+
+    if out_i < byte_len {
+        let remain: u32 = acc_bits
+        let tail_byte: u8 = if remain > 0u32 {
+            ((acc << (8u32 - remain)) & 255u32).to_u8()
+        } else {
+            0u8
+        }
+        dst[out_i] = tail_byte
+    }
+
+    // Mask off unused trailing padding bits in the final byte
+    let rem_bits: u64 = bit_len % 8u64
+    if rem_bits != 0u64 && byte_len > 0u64 {
+        let mask: u8 = (255u32 << (8u64 - rem_bits).to_u32()).to_u8()
+        dst[byte_len - 1u64] = dst[byte_len - 1u64] & mask
+    }
+
+    bit_len
+}
+
+/// Decode a 6-bit armored ASCII payload into `(Vec<u8>, bit_len)`.
+pub fn decode_ais_armored(armored: [u8], fill_bits: u8) -> (Vec<u8>, u64) fails { NmeaAisError } {
+    if fill_bits > 5u8 {
+        fail .InvalidFillBits { fill_bits }
+    }
+    let alen: u64 = armored.len()
+    if alen == 0u64 {
+        fail .EmptyInput
+    }
+    let raw_bits: u64 = alen * 6u64
+    if raw_bits < fill_bits.to_u64() {
+        fail .InvalidFillBits { fill_bits }
+    }
+    let bit_len: u64 = raw_bits - fill_bits.to_u64()
+    let byte_len: u64 = (bit_len + 7u64) / 8u64
+    let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    let actual_bits: u64 = decode_ais_armored_into(armored, fill_bits, mut buf.view_of_mut())?
+    (buf, actual_bits)
+}
+
+/// Encode a big-endian bit buffer `(bits, bit_len)` into `(armored_str, fill_bits)`.
+pub fn encode_ais_armored(bits: [u8], bit_len: u64) -> (str, u8) fails { NmeaAisError } {
+    let needed_bytes: u64 = (bit_len + 7u64) / 8u64
+    if bits.len() < needed_bytes {
+        fail .TruncatedBitPayload { needed_bits: bit_len, available_bits: bits.len() * 8u64 }
+    }
+    let rem: u64 = bit_len % 6u64
+    let fill_bits: u8 = if rem == 0u64 { 0u8 } else { (6u64 - rem).to_u8() }
+    let total_chars: u64 = (bit_len + fill_bits.to_u64()) / 6u64
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_chars)
+    let bit_pos: u64 = 0u64
+    for _ in 0u64..total_chars {
+        let sextet: u8 = 0u8
+        for k in 0u64..6u64 {
+            let b: u8 = if bit_pos < bit_len {
+                let byte_i: u64 = bit_pos / 8u64
+                let bit_i: u8 = (7u64 - (bit_pos % 8u64)).to_u8()
+                (bits[byte_i] >> bit_i) & 1u8
+            } else {
+                0u8
+            }
+            sextet = (sextet << 1u8) | b
+            bit_pos = bit_pos + 1u64
+        }
+        out.push_byte(encode_armor_sixbit(sextet))
+    }
+
+    let s: str = std.bytes.Bytes.into_str(move out) catch { _ => fail .InvalidFraming { at: 0u64 } }
+    (s, fill_bits)
+}
+
+// --- Zero-Allocation BitReader & BitWriter ---
+
+/// Zero-allocation MSB-first AIS bit reader over up to `1024` bits (`128` bytes).
+@derive(Eq, Show)
+pub struct BitReader {
+    pub bytes: [u8; 128],
+    pub bit_len: u64,
+    pub pos: u64,
+}
+
+/// Construct a `BitReader` from packed bytes `src` and valid bit count `bit_len`.
+pub fn BitReader.from_bytes(src: [u8], bit_len: u64) -> BitReader fails { NmeaAisError } {
+    let needed: u64 = (bit_len + 7u64) / 8u64
+    if needed > MAX_AIS_BYTES {
+        fail .CapacityExceeded { max_len: MAX_AIS_BYTES }
+    }
+    if src.len() < needed {
+        fail .TruncatedBitPayload { needed_bits: bit_len, available_bits: src.len() * 8u64 }
+    }
+    let bytes: [u8; 128] = [0u8; 128]
+    for i in 0u64..needed {
+        bytes[i] = src[i]
+    }
+    BitReader { bytes, bit_len, pos: 0u64 }
+}
+
+/// Construct a `BitReader` directly from a 6-bit armored ASCII slice and `fill_bits` (zero heap allocs).
+pub fn BitReader.from_armored(armored: [u8], fill_bits: u8) -> BitReader fails { NmeaAisError } {
+    let bytes: [u8; 128] = [0u8; 128]
+    let bit_len: u64 = decode_ais_armored_into(armored, fill_bits, mut bytes)?
+    BitReader { bytes, bit_len, pos: 0u64 }
+}
+
+/// Return the number of unread bits remaining.
+@inline(always)
+pub fn BitReader.remaining(r: BitReader) -> u64 {
+    if r.bit_len > r.pos { r.bit_len - r.pos } else { 0u64 }
+}
+
+/// Read `width` unsigned bits (`0..=64`) big-endian into a `u64`.
+@inline
+pub fn BitReader.read_u64(mut r: BitReader, width: u64) -> u64 fails { NmeaAisError } {
+    if width == 0u64 {
+        return 0u64
+    }
+    if width > 64u64 || r.pos + width > r.bit_len {
+        fail .TruncatedBitPayload { needed_bits: r.pos + width, available_bits: r.bit_len }
+    }
+    let val: u64 = 0u64
+    let rem: u64 = width
+    while rem > 0u64 {
+        let byte_idx: u64 = r.pos / 8u64
+        let bit_off: u64 = r.pos % 8u64
+        let avail: u64 = 8u64 - bit_off
+        let take: u64 = if rem < avail { rem } else { avail }
+        let shift: u8 = (avail - take).to_u8()
+        let mask: u8 = ((1u32 << take.to_u32()) - 1u32).to_u8()
+        let chunk: u64 = ((r.bytes[byte_idx] >> shift) & mask).to_u64()
+        val = (val << take) | chunk
+        r.pos = r.pos + take
+        rem = rem - take
+    }
+    val
+}
+
+/// Read `width` unsigned bits (`0..=32`) into `u32`.
+@inline(always)
+pub fn BitReader.read_u32(mut r: BitReader, width: u64) -> u32 fails { NmeaAisError } {
+    r.read_u64(width)?.to_u32()
+}
+
+/// Read `width` unsigned bits (`0..=16`) into `u16`.
+@inline(always)
+pub fn BitReader.read_u16(mut r: BitReader, width: u64) -> u16 fails { NmeaAisError } {
+    r.read_u64(width)?.to_u16()
+}
+
+/// Read `width` unsigned bits (`0..=8`) into `u8`.
+@inline(always)
+pub fn BitReader.read_u8(mut r: BitReader, width: u64) -> u8 fails { NmeaAisError } {
+    r.read_u64(width)?.to_u8()
+}
+
+/// Read a single 1-bit boolean flag.
+@inline(always)
+pub fn BitReader.read_bool(mut r: BitReader) -> bool fails { NmeaAisError } {
+    r.read_u64(1u64)? != 0u64
+}
+
+/// Read `width` signed two's-complement bits (`1..=32`) into `i32`.
+@inline
+pub fn BitReader.read_i32(mut r: BitReader, width: u64) -> i32 fails { NmeaAisError } {
+    if width == 0u64 || width > 32u64 {
+        fail .ValueOutOfRange { at: r.pos }
+    }
+    let raw: u64 = r.read_u64(width)?
+    let sign_bit: u64 = 1u64 << (width - 1u64)
+    if (raw & sign_bit) != 0u64 {
+        let full: i64 = (1u64 << width).to_i64()
+        (raw.to_i64() - full).to_i32()
+    } else {
+        raw.to_i32()
+    }
+}
+
+/// Skip `bits` bits in `r`.
+@inline
+pub fn BitReader.skip(mut r: BitReader, bits: u64) fails { NmeaAisError } {
+    if r.pos + bits > r.bit_len {
+        fail .TruncatedBitPayload { needed_bits: r.pos + bits, available_bits: r.bit_len }
+    }
+    r.pos = r.pos + bits
+}
+
+/// Read `char_count` ITU-R M.1371 6-bit ASCII characters, stopping at `'@'`, optionally trimming trailing spaces.
+priv fn read_sixbit_raw(mut r: BitReader, char_count: u64, trim_spaces: bool) -> str fails { NmeaAisError } {
+    let total_bits: u64 = char_count * 6u64
+    if r.pos + total_bits > r.bit_len {
+        fail .TruncatedBitPayload { needed_bits: r.pos + total_bits, available_bits: r.bit_len }
+    }
+
+    let tmp: [u8; 64] = [0u8; 64]
+    let cap: u64 = if char_count <= 64u64 { char_count } else { 64u64 }
+    let len: u64 = 0u64
+    let stopped: bool = false
+
+    for _ in 0u64..char_count {
+        let v: u8 = r.read_u8(6u64)?
+        if !stopped {
+            if v == 0u8 {
+                stopped = true
+            } else if len < cap {
+                let ch: u8 = if v < 32u8 { v + 64u8 } else { v }
+                tmp[len] = ch
+                len = len + 1u64
+            }
+        }
+    }
+
+    if trim_spaces {
+        while len > 0u64 && tmp[len - 1u64] == 32u8 {
+            len = len - 1u64
+        }
+    }
+
+    ascii_buf_to_str(tmp, len)
+}
+
+/// Read `char_count` ITU-R M.1371 6-bit ASCII characters, stopping at `'@'` and trimming trailing spaces.
+pub fn BitReader.read_sixbit_ascii(mut r: BitReader, char_count: u64) -> str fails { NmeaAisError } {
+    read_sixbit_raw(mut r, char_count, true)?
+}
+
+/// Zero-allocation MSB-first AIS bit writer (for encoding and round-trip tests).
+@derive(Eq, Show)
+pub struct BitWriter {
+    pub bytes: [u8; 128],
+    pub bit_len: u64,
+}
+
+/// Create an empty `BitWriter`.
+pub fn BitWriter.new() -> BitWriter {
+    BitWriter { bytes: [0u8; 128], bit_len: 0u64 }
+}
+
+/// Write the low `width` bits of `val` MSB-first into `w`.
+pub fn BitWriter.write_u64(mut w: BitWriter, width: u64, val: u64) fails { NmeaAisError } {
+    if width == 0u64 {
+        return
+    }
+    if width > 64u64 || w.bit_len + width > MAX_AIS_BYTES * 8u64 {
+        fail .CapacityExceeded { max_len: MAX_AIS_BYTES * 8u64 }
+    }
+    let rem: u64 = width
+    while rem > 0u64 {
+        let bit_idx: u64 = rem - 1u64
+        let bit: u8 = ((val >> bit_idx) & 1u64).to_u8()
+        if bit != 0u8 {
+            let byte_i: u64 = w.bit_len / 8u64
+            let bit_shift: u8 = (7u64 - (w.bit_len % 8u64)).to_u8()
+            w.bytes[byte_i] = w.bytes[byte_i] | (1u8 << bit_shift)
+        }
+        w.bit_len = w.bit_len + 1u64
+        rem = rem - 1u64
+    }
+}
+
+/// Write a signed `i32` in two's complement across `width` bits (`1..=32`).
+pub fn BitWriter.write_i32(mut w: BitWriter, width: u64, val: i32) fails { NmeaAisError } {
+    if width == 0u64 || width > 32u64 {
+        fail .ValueOutOfRange { at: w.bit_len }
+    }
+    let mask: u64 = (1u64 << width) - 1u64
+    let raw: u64 = if val < 0i32 {
+        ((1u64 << width).to_i64() + val.to_i64()).to_u64() & mask
+    } else {
+        val.to_u64() & mask
+    }
+    w.write_u64(width, raw)?
+}
+
+/// Write a single boolean bit.
+pub fn BitWriter.write_bool(mut w: BitWriter, flag: bool) fails { NmeaAisError } {
+    w.write_u64(1u64, if flag { 1u64 } else { 0u64 })?
+}
+
+/// Write `char_count` ITU-R M.1371 6-bit ASCII characters, right-padding with `'@'` (`0`).
+pub fn BitWriter.write_sixbit_ascii(mut w: BitWriter, char_count: u64, text: str) fails { NmeaAisError } {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    for i in 0u64..char_count {
+        let v: u64 = if i < n {
+            let b: u8 = raw[i]
+            let up: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+            if up >= 64u8 && up <= 95u8 {
+                (up - 64u8).to_u64()
+            } else if up >= 32u8 && up <= 63u8 {
+                up.to_u64()
+            } else {
+                32u64
+            }
+        } else {
+            0u64 // '@' padding
+        }
+        w.write_u64(6u64, v)?
+    }
+}
+
+/// Encode the accumulated bits of `w` into `(armored_str, fill_bits)`.
+pub fn BitWriter.to_armored(w: BitWriter) -> (str, u8) fails { NmeaAisError } {
+    encode_ais_armored(w.bytes, w.bit_len)?
+}
+
+// --- AIS Encapsulated Sentence (`!AIVDM` / `!AIVDO`) Framing & Formatting ---
+
+/// Parsed header & payload slice boundaries of a single `!AIVDM` or `!AIVDO` sentence.
+@derive(Copy, Eq, Show)
+pub struct AisSentence {
+    pub talker: TalkerId,
+    /// `true` for `!xxVDO` (own vessel), `false` for `!xxVDM` (other vessels).
+    pub own_vessel: bool,
+    /// Total number of fragments in this AIS message (`1..=9`).
+    pub frag_count: u8,
+    /// 1-based index of this fragment (`1..=frag_count`).
+    pub frag_num: u8,
+    /// Optional sequential message ID (`0..=9`) linking multi-fragment messages.
+    pub seq_id: Option<u8>,
+    /// Radio channel code (`'A'` = `65`, `'B'` = `66`, `'1'` = `49`, `'2'` = `50`, or `0` if empty).
+    pub channel: u8,
+    /// Byte start of the 6-bit armored payload inside the input slice.
+    pub payload_start: u64,
+    /// Byte end of the 6-bit armored payload inside the input slice.
+    pub payload_end: u64,
+    /// Number of trailing padding bits (`0..=5`) in the armored payload.
+    pub fill_bits: u8,
+    /// Verified XOR checksum.
+    pub checksum: u8,
+}
+
+/// Parse and verify the framing and checksum of a single `!AIVDM` / `!AIVDO` sentence (zero heap allocs).
+pub fn parse_ais_sentence_frame(raw: [u8]) -> AisSentence fails { NmeaAisError } {
+    let frame: NmeaFrame = parse_frame_bytes(raw)?
+    if frame.prefix != 33u8 {
+        fail .InvalidFraming { at: 0u64 }
+    }
+    let own_vessel: bool = match frame.kind {
+        .Vdm => false,
+        .Vdo => true,
+        _ => fail .WrongSentenceType,
+    }
+
+    let pos: u64 = frame.data_start
+    let end: u64 = frame.data_end
+
+    let (fc_s, fc_e) = scan_field_comma(raw, mut pos, end)?
+    let frag_count: u8 = parse_u8_span(raw, fc_s, fc_e)?
+    if frag_count < 1u8 || frag_count > 9u8 {
+        fail .InvalidFragment { frag_num: 0u8, frag_count }
+    }
+
+    let (fn_s, fn_e) = scan_field_comma(raw, mut pos, end)?
+    let frag_num: u8 = parse_u8_span(raw, fn_s, fn_e)?
+    if frag_num < 1u8 || frag_num > frag_count {
+        fail .InvalidFragment { frag_num, frag_count }
+    }
+
+    let (sq_s, sq_e) = scan_field_comma(raw, mut pos, end)?
+    let seq_id: Option<u8> = if sq_s == sq_e {
+        .None
+    } else {
+        let sv: u8 = parse_u8_span(raw, sq_s, sq_e)?
+        if sv > 9u8 {
+            fail .ValueOutOfRange { at: sq_s }
+        }
+        .Some(sv)
+    }
+
+    let (ch_s, ch_e) = scan_field_comma(raw, mut pos, end)?
+    let channel: u8 = if ch_s == ch_e {
+        0u8
+    } else if ch_e - ch_s == 1u64 {
+        raw[ch_s]
+    } else {
+        fail .InvalidField { at: ch_s }
+    }
+
+    let (pl_s, pl_e) = scan_field_comma(raw, mut pos, end)?
+    if pl_s == pl_e {
+        fail .InvalidField { at: pl_s }
+    }
+
+    let (fb_s, fb_e, extra) = scan_field(raw, mut pos, end)
+    if extra {
+        fail .InvalidField { at: pos }
+    }
+    let fill_bits: u8 = parse_u8_span(raw, fb_s, fb_e)?
+    if fill_bits > 5u8 {
+        fail .InvalidFillBits { fill_bits }
+    }
+    if frag_num < frag_count && fill_bits != 0u8 {
+        fail .InvalidFillBits { fill_bits }
+    }
+
+    AisSentence {
+        talker: frame.talker,
+        own_vessel,
+        frag_count,
+        frag_num,
+        seq_id,
+        channel,
+        payload_start: pl_s,
+        payload_end: pl_e,
+        fill_bits,
+        checksum: frame.checksum,
+    }
+}
+
+/// Format an `!AIVDM` or `!AIVDO` sentence with automatic XOR checksum (`*HH`).
+pub fn format_aivdm(
+    payload: str,
+    fill_bits: u8,
+    frag_count: u8,
+    frag_num: u8,
+    seq_id: Option<u8>,
+    channel: u8,
+    own_vessel: bool,
+) -> str fails { NmeaAisError } {
+    if fill_bits > 5u8 {
+        fail .InvalidFillBits { fill_bits }
+    }
+    if frag_count < 1u8 || frag_count > 9u8 || frag_num < 1u8 || frag_num > frag_count {
+        fail .InvalidFragment { frag_num, frag_count }
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 24u64)
+    body.push_str(if own_vessel { "AIVDO," } else { "AIVDM," })
+    body.push_u64(frag_count.to_u64())
+    body.push_byte(44u8)
+    body.push_u64(frag_num.to_u64())
+    body.push_byte(44u8)
+    if seq_id is .Some(s) {
+        body.push_u64(s.to_u64())
+    }
+    body.push_byte(44u8)
+    if channel != 0u8 {
+        body.push_byte(channel)
+    }
+    body.push_byte(44u8)
+    body.push_str(payload)
+    body.push_byte(44u8)
+    body.push_u64(fill_bits.to_u64())
+
+    let body_slice: [u8] = body.view_of()
+    let cs: u8 = nmea_checksum(body_slice)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_slice.len() + 4u64)
+    out.push_byte(33u8) // '!'
+    out.push_bytes(body_slice)
+    out.push_byte(42u8) // '*'
+    out.push_byte(HEX_UPPER[(cs >> 4u8).to_u64()])
+    out.push_byte(HEX_UPPER[(cs & 15u8).to_u64()])
+    std.bytes.Bytes.into_str(move out) catch { _ => fail .InvalidFraming { at: 0u64 } }
+}
+
+/// Split an armored AIS payload into one or more `!AIVDM`/`!AIVDO` sentences (max `max_chars` per fragment, standard 62).
+pub fn format_aivdm_fragments(
+    payload: str,
+    fill_bits: u8,
+    seq_id: u8,
+    channel: u8,
+    own_vessel: bool,
+    max_chars: u64,
+) -> Vec<str> fails { NmeaAisError } {
+    let raw: [u8] = payload
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail .EmptyInput
+    }
+    let chunk_size: u64 = if max_chars == 0u64 { 62u64 } else { max_chars }
+    let count: u64 = (n + chunk_size - 1u64) / chunk_size
+    if count > 9u64 {
+        fail .InvalidFragment { frag_num: 1u8, frag_count: 10u8 }
+    }
+
+    let out: Vec<str> = Vec.with_capacity<str>(count)
+    let seq_opt: Option<u8> = if count > 1u64 { .Some(seq_id % 10u8) } else { .None }
+    for idx in 0u64..count {
+        let start: u64 = idx * chunk_size
+        let end: u64 = if start + chunk_size < n { start + chunk_size } else { n }
+        let fb: u8 = if idx + 1u64 == count { fill_bits } else { 0u8 }
+        let frag_str: str = ascii_buf_to_str(raw[start..end], end - start)
+        let sentence: str = format_aivdm(
+            frag_str,
+            fb,
+            count.to_u8(),
+            (idx + 1u64).to_u8(),
+            seq_opt,
+            channel,
+            own_vessel,
+        )?
+        out.push(sentence)
+    }
+    out
+}
+
+// --- AIS Decoded Domain Types (ITU-R M.1371-5) ---
+
+/// AIS Class A Navigation Status (4-bit field, `0..=15`).
+@derive(Copy, Eq, Show)
+pub enum NavStatus {
+    UnderWayUsingEngine,
+    AtAnchor,
+    NotUnderCommand,
+    RestrictedManeuverability,
+    ConstrainedByDraught,
+    Moored,
+    Aground,
+    EngagedInFishing,
+    UnderWaySailing,
+    ReservedHsc,
+    ReservedWig,
+    PowerDrivenTowingAstern,
+    PowerDrivenPushingAhead,
+    Reserved13,
+    AisSartMobEpirb,
+    NotDefined,
+}
+
+/// Convert 4-bit navigation status integer (`0..=15`) into `NavStatus`.
+@inline
+pub fn NavStatus.from_u8(v: u8) -> NavStatus {
+    match v {
+        0u8 => .UnderWayUsingEngine,
+        1u8 => .AtAnchor,
+        2u8 => .NotUnderCommand,
+        3u8 => .RestrictedManeuverability,
+        4u8 => .ConstrainedByDraught,
+        5u8 => .Moored,
+        6u8 => .Aground,
+        7u8 => .EngagedInFishing,
+        8u8 => .UnderWaySailing,
+        9u8 => .ReservedHsc,
+        10u8 => .ReservedWig,
+        11u8 => .PowerDrivenTowingAstern,
+        12u8 => .PowerDrivenPushingAhead,
+        13u8 => .Reserved13,
+        14u8 => .AisSartMobEpirb,
+        _ => .NotDefined,
+    }
+}
+
+/// AIS Message Types 1, 2, 3 — Class A Position Report (`168` bits, zero heap allocs).
+@derive(Eq, Show)
+pub struct AisClassAPosition {
+    pub msg_type: u8,
+    pub repeat: u8,
+    pub mmsi: u32,
+    pub nav_status: NavStatus,
+    /// Raw signed 8-bit `ROT_AIS` (`-128` = not available, `±127` = turning > 5°/30s without TI).
+    pub rot_raw: i8,
+    /// Decoded Rate of Turn in degrees/minute (`None` when `rot_raw` is `-128` or `±127`).
+    pub rot_deg_per_min: Option<f64>,
+    /// Speed Over Ground in knots (`0.0..=102.2`), `None` if unavailable (`1023`).
+    pub sog_knots: Option<f64>,
+    /// Position accuracy (`true` = high <= 10 m, `false` = low > 10 m).
+    pub accuracy: bool,
+    /// Longitude in decimal degrees (`[-180.0, 180.0]`), `None` if unavailable (`181°`).
+    pub longitude: Option<f64>,
+    /// Latitude in decimal degrees (`[-90.0, 90.0]`), `None` if unavailable (`91°`).
+    pub latitude: Option<f64>,
+    /// Course Over Ground in degrees (`0.0..360.0`), `None` if unavailable (`3600`).
+    pub cog_deg: Option<f64>,
+    /// True Heading in integer degrees (`0..=359`), `None` if unavailable (`511`).
+    pub true_heading_deg: Option<u16>,
+    /// UTC second timestamp (`0..=59`; `60`=N/A, `61`=manual, `62`=DR, `63`=inoperative).
+    pub timestamp: u8,
+    /// Special maneuver indicator (`0`=N/A, `1`=no special, `2`=special).
+    pub maneuver: u8,
+    /// Receiver Autonomous Integrity Monitoring flag.
+    pub raim: bool,
+    /// 19-bit SOTDMA/ITDMA radio communication state.
+    pub radio_status: u32,
+}
+
+/// AIS Message Type 4 — Base Station Report (`168` bits, `Copy`, zero heap allocs).
+@derive(Copy, Eq, Show)
+pub struct AisBaseStation {
+    pub repeat: u8,
+    pub mmsi: u32,
+    pub year: Option<u16>,
+    pub month: Option<u8>,
+    pub day: Option<u8>,
+    pub hour: Option<u8>,
+    pub minute: Option<u8>,
+    pub second: Option<u8>,
+    pub accuracy: bool,
+    pub longitude: Option<f64>,
+    pub latitude: Option<f64>,
+    pub epfd_type: u8,
+    pub raim: bool,
+    pub radio_status: u32,
+}
+
+/// AIS Message Type 5 — Static and Voyage Related Data (`424` bits, typically 2 fragments).
+@derive(Eq, Show)
+pub struct AisStaticVoyage {
+    pub repeat: u8,
+    pub mmsi: u32,
+    pub ais_version: u8,
+    pub imo: u32,
+    pub callsign: str,
+    pub vessel_name: str,
+    pub ship_type: u8,
+    pub dim_a: u16,
+    pub dim_b: u16,
+    pub dim_c: u8,
+    pub dim_d: u8,
+    pub epfd_type: u8,
+    pub eta_month: Option<u8>,
+    pub eta_day: Option<u8>,
+    pub eta_hour: Option<u8>,
+    pub eta_minute: Option<u8>,
+    /// Maximum present static draught in meters (`0.1` m resolution).
+    pub draught_m: f64,
+    pub destination: str,
+    /// Data Terminal Equipment ready flag (`true` = ready / `0` on wire, `false` = not ready / `1` on wire).
+    pub dte_ready: bool,
+}
+
+/// AIS Message Type 18 — Standard Class B CS Position Report (`168` bits, zero heap allocs).
+@derive(Eq, Show)
+pub struct AisClassBPosition {
+    pub repeat: u8,
+    pub mmsi: u32,
+    pub sog_knots: Option<f64>,
+    pub accuracy: bool,
+    pub longitude: Option<f64>,
+    pub latitude: Option<f64>,
+    pub cog_deg: Option<f64>,
+    pub true_heading_deg: Option<u16>,
+    pub timestamp: u8,
+    pub cs_unit: bool,
+    pub display_flag: bool,
+    pub dsc_flag: bool,
+    pub band_flag: bool,
+    pub msg22_flag: bool,
+    pub assigned: bool,
+    pub raim: bool,
+    pub radio_status: u32,
+}
+
+/// AIS Message Type 19 — Extended Class B CS Position Report (`312` bits).
+@derive(Eq, Show)
+pub struct AisClassBExtended {
+    pub repeat: u8,
+    pub mmsi: u32,
+    pub sog_knots: Option<f64>,
+    pub accuracy: bool,
+    pub longitude: Option<f64>,
+    pub latitude: Option<f64>,
+    pub cog_deg: Option<f64>,
+    pub true_heading_deg: Option<u16>,
+    pub timestamp: u8,
+    pub vessel_name: str,
+    pub ship_type: u8,
+    pub dim_a: u16,
+    pub dim_b: u16,
+    pub dim_c: u8,
+    pub dim_d: u8,
+    pub epfd_type: u8,
+    pub raim: bool,
+    pub dte_ready: bool,
+    pub assigned: bool,
+}
+
+/// AIS Message Type 21 — Aid-to-Navigation (AtoN) Report (`272..=361` bits).
+@derive(Eq, Show)
+pub struct AisAidToNav {
+    pub repeat: u8,
+    pub mmsi: u32,
+    pub aid_type: u8,
+    /// Full AtoN name (base 20 chars plus optional Name Extension if present).
+    pub name: str,
+    pub accuracy: bool,
+    pub longitude: Option<f64>,
+    pub latitude: Option<f64>,
+    pub dim_a: u16,
+    pub dim_b: u16,
+    pub dim_c: u8,
+    pub dim_d: u8,
+    pub epfd_type: u8,
+    pub timestamp: u8,
+    pub off_position: bool,
+    pub regional: u8,
+    pub raim: bool,
+    pub virtual_aid: bool,
+    pub assigned: bool,
+}
+
+/// AIS Message Type 24 Part A — Static Data Report (Vessel Name, `160` bits).
+@derive(Eq, Show)
+pub struct AisStaticDataPartA {
+    pub repeat: u8,
+    pub mmsi: u32,
+    pub vessel_name: str,
+}
+
+/// AIS Message Type 24 Part B — Static Data Report (Ship Type, Vendor, Callsign, Dimensions / Mothership, `168` bits).
+@derive(Eq, Show)
+pub struct AisStaticDataPartB {
+    pub repeat: u8,
+    pub mmsi: u32,
+    pub ship_type: u8,
+    pub vendor_id: str,
+    pub callsign: str,
+    pub dim_a: u16,
+    pub dim_b: u16,
+    pub dim_c: u8,
+    pub dim_d: u8,
+    /// Populated instead of `dim_a..dim_d` when MMSI represents an auxiliary craft (`98xxxxxxx`).
+    pub mothership_mmsi: Option<u32>,
+}
+
+/// Unified decoded ITU-R M.1371-5 AIS message enum.
+@derive(Eq, Show)
+pub enum AisMessage {
+    ClassAPosition(AisClassAPosition),
+    BaseStation(AisBaseStation),
+    StaticVoyage(AisStaticVoyage),
+    ClassBPosition(AisClassBPosition),
+    ClassBExtended(AisClassBExtended),
+    AidToNav(AisAidToNav),
+    StaticDataPartA(AisStaticDataPartA),
+    StaticDataPartB(AisStaticDataPartB),
+}
+
+/// Return the AIS message type number (`1`, `2`, `3`, `4`, `5`, `18`, `19`, `21`, or `24`).
+pub fn AisMessage.msg_type(m: AisMessage) -> u8 {
+    match m {
+        .ClassAPosition(p) => p.msg_type,
+        .BaseStation(_) => 4u8,
+        .StaticVoyage(_) => 5u8,
+        .ClassBPosition(_) => 18u8,
+        .ClassBExtended(_) => 19u8,
+        .AidToNav(_) => 21u8,
+        .StaticDataPartA(_) => 24u8,
+        .StaticDataPartB(_) => 24u8,
+    }
+}
+
+/// Return the 30-bit MMSI of any decoded `AisMessage`.
+pub fn AisMessage.mmsi(m: AisMessage) -> u32 {
+    match m {
+        .ClassAPosition(p) => p.mmsi,
+        .BaseStation(b) => b.mmsi,
+        .StaticVoyage(v) => v.mmsi,
+        .ClassBPosition(b) => b.mmsi,
+        .ClassBExtended(e) => e.mmsi,
+        .AidToNav(a) => a.mmsi,
+        .StaticDataPartA(a) => a.mmsi,
+        .StaticDataPartB(b) => b.mmsi,
+    }
+}
+
+// --- AIS Field Decoding Helpers ---
+
+@inline
+priv fn decode_ais_lon(raw: i32) -> Option<f64> {
+    if raw == 108_600_000i32 || raw < -108_000_000i32 || raw > 108_000_000i32 {
+        return .None
+    }
+    .Some(raw.to_f64() / 600_000.0)
+}
+
+@inline
+priv fn decode_ais_lat(raw: i32) -> Option<f64> {
+    if raw == 54_600_000i32 || raw < -54_000_000i32 || raw > 54_000_000i32 {
+        return .None
+    }
+    .Some(raw.to_f64() / 600_000.0)
+}
+
+@inline
+priv fn decode_ais_sog(raw: u16) -> Option<f64> {
+    if raw >= 1023u16 {
+        return .None
+    }
+    .Some(raw.to_f64() / 10.0)
+}
+
+@inline
+priv fn decode_ais_cog(raw: u16) -> Option<f64> {
+    if raw >= 3600u16 {
+        return .None
+    }
+    .Some(raw.to_f64() / 10.0)
+}
+
+@inline
+priv fn decode_ais_heading(raw: u16) -> Option<u16> {
+    if raw >= 360u16 {
+        return .None
+    }
+    .Some(raw)
+}
+
+@inline
+priv fn decode_ais_rot(raw: i8) -> Option<f64> {
+    if raw == -128i8 || raw == 127i8 || raw == -127i8 {
+        return .None
+    }
+    let ratio: f64 = raw.to_f64() / 4.733
+    let mag: f64 = ratio * ratio
+    if raw < 0i8 { .Some(-mag) } else { .Some(mag) }
+}
+
+// --- Typed AIS Payload Decoders ---
+
+/// Decode an AIS message from an already-unpacked `BitReader`.
+pub fn decode_ais_bits(mut r: BitReader) -> AisMessage fails { NmeaAisError } {
+    if r.remaining() < 38u64 {
+        fail .TruncatedBitPayload { needed_bits: 38u64, available_bits: r.remaining() }
+    }
+    let msg_type: u8 = r.read_u8(6u64)?
+    let repeat: u8 = r.read_u8(2u64)?
+    let mmsi: u32 = r.read_u32(30u64)?
+
+    match msg_type {
+        1u8 | 2u8 | 3u8 => .ClassAPosition(decode_type_123(mut r, msg_type, repeat, mmsi)?),
+        4u8 => .BaseStation(decode_type_4(mut r, repeat, mmsi)?),
+        5u8 => .StaticVoyage(decode_type_5(mut r, repeat, mmsi)?),
+        18u8 => .ClassBPosition(decode_type_18(mut r, repeat, mmsi)?),
+        19u8 => .ClassBExtended(decode_type_19(mut r, repeat, mmsi)?),
+        21u8 => .AidToNav(decode_type_21(mut r, repeat, mmsi)?),
+        24u8 => decode_type_24(mut r, repeat, mmsi)?,
+        _ => fail .UnsupportedAisType { msg_type },
+    }
+}
+
+/// Decode a complete 6-bit armored AIS payload (single or already reassembled) into an `AisMessage`.
+pub fn decode_ais_armored_message(armored: [u8], fill_bits: u8) -> AisMessage fails { NmeaAisError } {
+    let r: BitReader = BitReader.from_armored(armored, fill_bits)?
+    decode_ais_bits(mut r)?
+}
+
+/// Parse and decode a single-fragment `!AIVDM` or `!AIVDO` sentence directly.
+pub fn parse_ais_sentence(raw: [u8]) -> AisMessage fails { NmeaAisError } {
+    let s: AisSentence = parse_ais_sentence_frame(raw)?
+    if s.frag_count != 1u8 || s.frag_num != 1u8 {
+        fail .InvalidFragment { frag_num: s.frag_num, frag_count: s.frag_count }
+    }
+    decode_ais_armored_message(raw[s.payload_start..s.payload_end], s.fill_bits)?
+}
+
+/// Zero-allocation decoder for single-fragment Class A Position Reports (Types 1, 2, 3).
+pub fn parse_ais_class_a(raw: [u8]) -> AisClassAPosition fails { NmeaAisError } {
+    let s: AisSentence = parse_ais_sentence_frame(raw)?
+    if s.frag_count != 1u8 || s.frag_num != 1u8 {
+        fail .InvalidFragment { frag_num: s.frag_num, frag_count: s.frag_count }
+    }
+    let r: BitReader = BitReader.from_armored(raw[s.payload_start..s.payload_end], s.fill_bits)?
+    if r.remaining() < 168u64 {
+        fail .TruncatedBitPayload { needed_bits: 168u64, available_bits: r.remaining() }
+    }
+    let msg_type: u8 = r.read_u8(6u64)?
+    if msg_type != 1u8 && msg_type != 2u8 && msg_type != 3u8 {
+        fail .UnsupportedAisType { msg_type }
+    }
+    let repeat: u8 = r.read_u8(2u64)?
+    let mmsi: u32 = r.read_u32(30u64)?
+    decode_type_123(mut r, msg_type, repeat, mmsi)?
+}
+
+priv fn decode_type_123(mut r: BitReader, msg_type: u8, repeat: u8, mmsi: u32) -> AisClassAPosition fails { NmeaAisError } {
+    if r.bit_len < 168u64 {
+        fail .TruncatedBitPayload { needed_bits: 168u64, available_bits: r.bit_len }
+    }
+    let nav_status: NavStatus = NavStatus.from_u8(r.read_u8(4u64)?)
+    let rot_raw: i8 = r.read_i32(8u64)?.to_i8()
+    let sog_raw: u16 = r.read_u16(10u64)?
+    let accuracy: bool = r.read_bool()?
+    let lon_raw: i32 = r.read_i32(28u64)?
+    let lat_raw: i32 = r.read_i32(27u64)?
+    let cog_raw: u16 = r.read_u16(12u64)?
+    let hdg_raw: u16 = r.read_u16(9u64)?
+    let timestamp: u8 = r.read_u8(6u64)?
+    let maneuver: u8 = r.read_u8(2u64)?
+    r.skip(3u64)?
+    let raim: bool = r.read_bool()?
+    let radio_status: u32 = r.read_u32(19u64)?
+
+    AisClassAPosition {
+        msg_type,
+        repeat,
+        mmsi,
+        nav_status,
+        rot_raw,
+        rot_deg_per_min: decode_ais_rot(rot_raw),
+        sog_knots: decode_ais_sog(sog_raw),
+        accuracy,
+        longitude: decode_ais_lon(lon_raw),
+        latitude: decode_ais_lat(lat_raw),
+        cog_deg: decode_ais_cog(cog_raw),
+        true_heading_deg: decode_ais_heading(hdg_raw),
+        timestamp,
+        maneuver,
+        raim,
+        radio_status,
+    }
+}
+
+priv fn decode_type_4(mut r: BitReader, repeat: u8, mmsi: u32) -> AisBaseStation fails { NmeaAisError } {
+    if r.bit_len < 168u64 {
+        fail .TruncatedBitPayload { needed_bits: 168u64, available_bits: r.bit_len }
+    }
+    let year_raw: u16 = r.read_u16(14u64)?
+    let month_raw: u8 = r.read_u8(4u64)?
+    let day_raw: u8 = r.read_u8(5u64)?
+    let hour_raw: u8 = r.read_u8(5u64)?
+    let min_raw: u8 = r.read_u8(6u64)?
+    let sec_raw: u8 = r.read_u8(6u64)?
+    let accuracy: bool = r.read_bool()?
+    let lon_raw: i32 = r.read_i32(28u64)?
+    let lat_raw: i32 = r.read_i32(27u64)?
+    let epfd_type: u8 = r.read_u8(4u64)?
+    r.skip(10u64)?
+    let raim: bool = r.read_bool()?
+    let radio_status: u32 = r.read_u32(19u64)?
+
+    AisBaseStation {
+        repeat,
+        mmsi,
+        year: if year_raw == 0u16 { .None } else { .Some(year_raw) },
+        month: if month_raw == 0u8 || month_raw > 12u8 { .None } else { .Some(month_raw) },
+        day: if day_raw == 0u8 || day_raw > 31u8 { .None } else { .Some(day_raw) },
+        hour: if hour_raw >= 24u8 { .None } else { .Some(hour_raw) },
+        minute: if min_raw >= 60u8 { .None } else { .Some(min_raw) },
+        second: if sec_raw >= 60u8 { .None } else { .Some(sec_raw) },
+        accuracy,
+        longitude: decode_ais_lon(lon_raw),
+        latitude: decode_ais_lat(lat_raw),
+        epfd_type,
+        raim,
+        radio_status,
+    }
+}
+
+priv fn decode_type_5(mut r: BitReader, repeat: u8, mmsi: u32) -> AisStaticVoyage fails { NmeaAisError } {
+    if r.bit_len < 422u64 {
+        fail .TruncatedBitPayload { needed_bits: 422u64, available_bits: r.bit_len }
+    }
+    let ais_version: u8 = r.read_u8(2u64)?
+    let imo: u32 = r.read_u32(30u64)?
+    let callsign: str = r.read_sixbit_ascii(7u64)?
+    let vessel_name: str = r.read_sixbit_ascii(20u64)?
+    let ship_type: u8 = r.read_u8(8u64)?
+    let dim_a: u16 = r.read_u16(9u64)?
+    let dim_b: u16 = r.read_u16(9u64)?
+    let dim_c: u8 = r.read_u8(6u64)?
+    let dim_d: u8 = r.read_u8(6u64)?
+    let epfd_type: u8 = r.read_u8(4u64)?
+    let eta_m: u8 = r.read_u8(4u64)?
+    let eta_d: u8 = r.read_u8(5u64)?
+    let eta_h: u8 = r.read_u8(5u64)?
+    let eta_min: u8 = r.read_u8(6u64)?
+    let draught_raw: u8 = r.read_u8(8u64)?
+    let destination: str = r.read_sixbit_ascii(20u64)?
+    let dte_ready: bool = if r.remaining() >= 1u64 { !r.read_bool()? } else { false }
+
+    AisStaticVoyage {
+        repeat,
+        mmsi,
+        ais_version,
+        imo,
+        callsign,
+        vessel_name,
+        ship_type,
+        dim_a,
+        dim_b,
+        dim_c,
+        dim_d,
+        epfd_type,
+        eta_month: if eta_m == 0u8 || eta_m > 12u8 { .None } else { .Some(eta_m) },
+        eta_day: if eta_d == 0u8 || eta_d > 31u8 { .None } else { .Some(eta_d) },
+        eta_hour: if eta_h >= 24u8 { .None } else { .Some(eta_h) },
+        eta_minute: if eta_min >= 60u8 { .None } else { .Some(eta_min) },
+        draught_m: draught_raw.to_f64() / 10.0,
+        destination,
+        dte_ready,
+    }
+}
+
+priv fn decode_type_18(mut r: BitReader, repeat: u8, mmsi: u32) -> AisClassBPosition fails { NmeaAisError } {
+    if r.bit_len < 168u64 {
+        fail .TruncatedBitPayload { needed_bits: 168u64, available_bits: r.bit_len }
+    }
+    r.skip(8u64)? // regional reserved
+    let sog_raw: u16 = r.read_u16(10u64)?
+    let accuracy: bool = r.read_bool()?
+    let lon_raw: i32 = r.read_i32(28u64)?
+    let lat_raw: i32 = r.read_i32(27u64)?
+    let cog_raw: u16 = r.read_u16(12u64)?
+    let hdg_raw: u16 = r.read_u16(9u64)?
+    let timestamp: u8 = r.read_u8(6u64)?
+    r.skip(2u64)? // regional reserved
+    let cs_unit: bool = r.read_bool()?
+    let display_flag: bool = r.read_bool()?
+    let dsc_flag: bool = r.read_bool()?
+    let band_flag: bool = r.read_bool()?
+    let msg22_flag: bool = r.read_bool()?
+    let assigned: bool = r.read_bool()?
+    let raim: bool = r.read_bool()?
+    let radio_status: u32 = r.read_u32(20u64)?
+
+    AisClassBPosition {
+        repeat,
+        mmsi,
+        sog_knots: decode_ais_sog(sog_raw),
+        accuracy,
+        longitude: decode_ais_lon(lon_raw),
+        latitude: decode_ais_lat(lat_raw),
+        cog_deg: decode_ais_cog(cog_raw),
+        true_heading_deg: decode_ais_heading(hdg_raw),
+        timestamp,
+        cs_unit,
+        display_flag,
+        dsc_flag,
+        band_flag,
+        msg22_flag,
+        assigned,
+        raim,
+        radio_status,
+    }
+}
+
+priv fn decode_type_19(mut r: BitReader, repeat: u8, mmsi: u32) -> AisClassBExtended fails { NmeaAisError } {
+    if r.bit_len < 308u64 {
+        fail .TruncatedBitPayload { needed_bits: 308u64, available_bits: r.bit_len }
+    }
+    r.skip(8u64)? // regional reserved
+    let sog_raw: u16 = r.read_u16(10u64)?
+    let accuracy: bool = r.read_bool()?
+    let lon_raw: i32 = r.read_i32(28u64)?
+    let lat_raw: i32 = r.read_i32(27u64)?
+    let cog_raw: u16 = r.read_u16(12u64)?
+    let hdg_raw: u16 = r.read_u16(9u64)?
+    let timestamp: u8 = r.read_u8(6u64)?
+    r.skip(4u64)? // regional reserved
+    let vessel_name: str = r.read_sixbit_ascii(20u64)?
+    let ship_type: u8 = r.read_u8(8u64)?
+    let dim_a: u16 = r.read_u16(9u64)?
+    let dim_b: u16 = r.read_u16(9u64)?
+    let dim_c: u8 = r.read_u8(6u64)?
+    let dim_d: u8 = r.read_u8(6u64)?
+    let epfd_type: u8 = r.read_u8(4u64)?
+    let raim: bool = r.read_bool()?
+    let dte_ready: bool = !r.read_bool()?
+    let assigned: bool = r.read_bool()?
+
+    AisClassBExtended {
+        repeat,
+        mmsi,
+        sog_knots: decode_ais_sog(sog_raw),
+        accuracy,
+        longitude: decode_ais_lon(lon_raw),
+        latitude: decode_ais_lat(lat_raw),
+        cog_deg: decode_ais_cog(cog_raw),
+        true_heading_deg: decode_ais_heading(hdg_raw),
+        timestamp,
+        vessel_name,
+        ship_type,
+        dim_a,
+        dim_b,
+        dim_c,
+        dim_d,
+        epfd_type,
+        raim,
+        dte_ready,
+        assigned,
+    }
+}
+
+priv fn decode_type_21(mut r: BitReader, repeat: u8, mmsi: u32) -> AisAidToNav fails { NmeaAisError } {
+    if r.bit_len < 272u64 {
+        fail .TruncatedBitPayload { needed_bits: 272u64, available_bits: r.bit_len }
+    }
+    let aid_type: u8 = r.read_u8(5u64)?
+    let has_ext: bool = r.bit_len >= 278u64
+    // Preserve trailing space in base 20-char name when a Name Extension follows
+    let base_name: str = read_sixbit_raw(mut r, 20u64, !has_ext)?
+    let accuracy: bool = r.read_bool()?
+    let lon_raw: i32 = r.read_i32(28u64)?
+    let lat_raw: i32 = r.read_i32(27u64)?
+    let dim_a: u16 = r.read_u16(9u64)?
+    let dim_b: u16 = r.read_u16(9u64)?
+    let dim_c: u8 = r.read_u8(6u64)?
+    let dim_d: u8 = r.read_u8(6u64)?
+    let epfd_type: u8 = r.read_u8(4u64)?
+    let timestamp: u8 = r.read_u8(6u64)?
+    let off_position: bool = r.read_bool()?
+    let regional: u8 = r.read_u8(8u64)?
+    let raim: bool = r.read_bool()?
+    let virtual_aid: bool = r.read_bool()?
+    let assigned: bool = r.read_bool()?
+    r.skip(1u64)? // spare
+
+    let full_name: str = base_name
+    let ext_chars: u64 = r.remaining() / 6u64
+    if ext_chars > 0u64 {
+        let clamped: u64 = if ext_chars > 14u64 { 14u64 } else { ext_chars }
+        let ext: str = r.read_sixbit_ascii(clamped)?
+        if !ext.is_empty() {
+            full_name.push(ext)
+        } else {
+            // Trim trailing spaces from base_name if extension was empty/padding-only
+            let raw_b: [u8] = full_name
+            let n: u64 = raw_b.len()
+            while n > 0u64 && raw_b[n - 1u64] == 32u8 {
+                n = n - 1u64
+            }
+            full_name = ascii_buf_to_str(raw_b, n)
+        }
+    }
+
+    AisAidToNav {
+        repeat,
+        mmsi,
+        aid_type,
+        name: full_name,
+        accuracy,
+        longitude: decode_ais_lon(lon_raw),
+        latitude: decode_ais_lat(lat_raw),
+        dim_a,
+        dim_b,
+        dim_c,
+        dim_d,
+        epfd_type,
+        timestamp,
+        off_position,
+        regional,
+        raim,
+        virtual_aid,
+        assigned,
+    }
+}
+
+priv fn decode_type_24(mut r: BitReader, repeat: u8, mmsi: u32) -> AisMessage fails { NmeaAisError } {
+    if r.remaining() < 2u64 {
+        fail .TruncatedBitPayload { needed_bits: 40u64, available_bits: r.bit_len }
+    }
+    let part_num: u8 = r.read_u8(2u64)?
+    if part_num == 0u8 {
+        if r.bit_len < 160u64 {
+            fail .TruncatedBitPayload { needed_bits: 160u64, available_bits: r.bit_len }
+        }
+        let vessel_name: str = r.read_sixbit_ascii(20u64)?
+        .StaticDataPartA(AisStaticDataPartA { repeat, mmsi, vessel_name })
+    } else if part_num == 1u8 {
+        if r.bit_len < 162u64 {
+            fail .TruncatedBitPayload { needed_bits: 162u64, available_bits: r.bit_len }
+        }
+        let ship_type: u8 = r.read_u8(8u64)?
+        let vendor_id: str = r.read_sixbit_ascii(7u64)?
+        let callsign: str = r.read_sixbit_ascii(7u64)?
+
+        let is_aux: bool = mmsi >= 980_000_000u32 && mmsi <= 989_999_999u32
+        if is_aux {
+            let ms_mmsi: u32 = r.read_u32(30u64)?
+            .StaticDataPartB(AisStaticDataPartB {
+                repeat,
+                mmsi,
+                ship_type,
+                vendor_id,
+                callsign,
+                dim_a: 0u16,
+                dim_b: 0u16,
+                dim_c: 0u8,
+                dim_d: 0u8,
+                mothership_mmsi: .Some(ms_mmsi),
+            })
+        } else {
+            let dim_a: u16 = r.read_u16(9u64)?
+            let dim_b: u16 = r.read_u16(9u64)?
+            let dim_c: u8 = r.read_u8(6u64)?
+            let dim_d: u8 = r.read_u8(6u64)?
+            .StaticDataPartB(AisStaticDataPartB {
+                repeat,
+                mmsi,
+                ship_type,
+                vendor_id,
+                callsign,
+                dim_a,
+                dim_b,
+                dim_c,
+                dim_d,
+                mothership_mmsi: .None,
+            })
+        }
+    } else {
+        fail .InvalidAisPartNumber { part_num }
+    }
+}
+
+// --- Multi-Fragment AIS Reassembler ---
+
+/// Result of feeding one `!AIVDM`/`!AIVDO` sentence into `AisReassembler`.
+@derive(Eq, Show)
+pub enum AisFeedResult {
+    /// Fragment buffered; awaiting subsequent fragment(s) to complete the message.
+    Incomplete { pub frag_num: u8, pub frag_count: u8 },
+    /// Complete AIS message decoded (either single-fragment or final reassembled fragment).
+    Complete(AisMessage),
+}
+
+priv struct AisReassemblySlot {
+    pub active: bool,
+    pub own_vessel: bool,
+    pub seq_id: u8,
+    pub channel: u8,
+    pub frag_count: u8,
+    pub next_frag: u8,
+    pub armored_buf: [u8; 170],
+    pub armored_len: u64,
+    pub order: u64,
+}
+
+priv fn empty_slot() -> AisReassemblySlot {
+    AisReassemblySlot {
+        active: false,
+        own_vessel: false,
+        seq_id: 0u8,
+        channel: 0u8,
+        frag_count: 0u8,
+        next_frag: 0u8,
+        armored_buf: [0u8; 170],
+        armored_len: 0u64,
+        order: 0u64,
+    }
+}
+
+/// Bounded in-memory multi-fragment `!AIVDM`/`!AIVDO` reassembler keyed by `(own_vessel, seq_id, channel)`.
+pub struct AisReassembler {
+    priv slots: Vec<AisReassemblySlot>,
+    priv clock: u64,
+}
+
+/// Create an empty `AisReassembler` with 16 bounded concurrent reassembly slots.
+pub fn AisReassembler.new() -> AisReassembler {
+    let slots: Vec<AisReassemblySlot> = Vec.with_capacity<AisReassemblySlot>(REASSEMBLY_SLOTS)
+    for _ in 0u64..REASSEMBLY_SLOTS {
+        slots.push(empty_slot())
+    }
+    AisReassembler { slots, clock: 0u64 }
+}
+
+/// Return the number of in-flight incomplete multi-fragment messages currently buffered.
+pub fn AisReassembler.pending_count(reasm: AisReassembler) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..reasm.slots.len() {
+        if reasm.slots[i].active {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+/// Clear all pending incomplete fragments.
+pub fn AisReassembler.clear(mut reasm: AisReassembler) {
+    for i in 0u64..reasm.slots.len() {
+        reasm.slots[i].active = false
+        reasm.slots[i].armored_len = 0u64
+    }
+}
+
+/// Feed one `!AIVDM`/`!AIVDO` sentence byte slice into `reasm`.
+pub fn AisReassembler.feed_bytes(mut reasm: AisReassembler, raw: [u8]) -> AisFeedResult fails { NmeaAisError } {
+    let s: AisSentence = parse_ais_sentence_frame(raw)?
+    let payload: [u8] = raw[s.payload_start..s.payload_end]
+
+    // Fast path: single-fragment message (no slot buffering needed)
+    if s.frag_count == 1u8 {
+        let msg: AisMessage = decode_ais_armored_message(payload, s.fill_bits)?
+        return .Complete(msg)
+    }
+
+    let .Some(seq_id) = s.seq_id else {
+        fail .InvalidFragment { frag_num: s.frag_num, frag_count: s.frag_count }
+    }
+
+    let plen: u64 = payload.len()
+    if plen > MAX_AIS_ARMORED_LEN {
+        fail .CapacityExceeded { max_len: MAX_AIS_ARMORED_LEN }
+    }
+
+    reasm.clock = reasm.clock + 1u64
+    let n_slots: u64 = reasm.slots.len()
+
+    // Search for an existing slot matching (own_vessel, seq_id, channel)
+    let found_idx: Option<u64> = .None
+    for i in 0u64..n_slots {
+        let sl: view AisReassemblySlot = reasm.slots[i]
+        if sl.active && sl.own_vessel == s.own_vessel && sl.seq_id == seq_id && sl.channel == s.channel {
+            found_idx = .Some(i)
+            break
+        }
+    }
+
+    if s.frag_num == 1u8 {
+        // Choose matching slot (overwrite stale sequence), first free slot, or oldest slot (LRU eviction)
+        let target: u64 = if found_idx is .Some(idx) {
+            idx
+        } else {
+            let chosen: u64 = 0u64
+            let oldest_order: u64 = std.u64.MAX
+            for i in 0u64..n_slots {
+                if !reasm.slots[i].active {
+                    chosen = i
+                    break
+                }
+                if reasm.slots[i].order < oldest_order {
+                    oldest_order = reasm.slots[i].order
+                    chosen = i
+                }
+            }
+            chosen
+        }
+
+        let buf: [u8; 170] = [0u8; 170]
+        for k in 0u64..plen {
+            buf[k] = payload[k]
+        }
+        reasm.slots[target] = AisReassemblySlot {
+            active: true,
+            own_vessel: s.own_vessel,
+            seq_id,
+            channel: s.channel,
+            frag_count: s.frag_count,
+            next_frag: 2u8,
+            armored_buf: buf,
+            armored_len: plen,
+            order: reasm.clock,
+        }
+        return .Incomplete { frag_num: s.frag_num, frag_count: s.frag_count }
+    }
+
+    // Subsequent fragment (frag_num >= 2)
+    let .Some(idx) = found_idx else {
+        fail .InvalidFragment { frag_num: s.frag_num, frag_count: s.frag_count }
+    }
+
+    if reasm.slots[idx].frag_count != s.frag_count || reasm.slots[idx].next_frag != s.frag_num {
+        reasm.slots[idx].active = false
+        fail .InvalidFragment { frag_num: s.frag_num, frag_count: s.frag_count }
+    }
+
+    let cur_len: u64 = reasm.slots[idx].armored_len
+    if cur_len + plen > MAX_AIS_ARMORED_LEN {
+        reasm.slots[idx].active = false
+        fail .CapacityExceeded { max_len: MAX_AIS_ARMORED_LEN }
+    }
+
+    for k in 0u64..plen {
+        reasm.slots[idx].armored_buf[cur_len + k] = payload[k]
+    }
+    let new_len: u64 = cur_len + plen
+    reasm.slots[idx].armored_len = new_len
+    reasm.slots[idx].order = reasm.clock
+
+    if s.frag_num < s.frag_count {
+        reasm.slots[idx].next_frag = s.frag_num + 1u8
+        return .Incomplete { frag_num: s.frag_num, frag_count: s.frag_count }
+    }
+
+    // Final fragment arrived: decode assembled payload and release slot
+    let assembled: [u8; 170] = reasm.slots[idx].armored_buf
+    reasm.slots[idx].active = false
+    reasm.slots[idx].armored_len = 0u64
+    let msg: AisMessage = decode_ais_armored_message(assembled[0u64..new_len], s.fill_bits)?
+    .Complete(msg)
+}
+
+/// Feed one `!AIVDM`/`!AIVDO` string sentence into `reasm`.
+@inline
+pub fn AisReassembler.feed_str(mut reasm: AisReassembler, sentence: str) -> AisFeedResult fails { NmeaAisError } {
+    reasm.feed_bytes(sentence)?
+}

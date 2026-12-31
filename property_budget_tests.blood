@@ -1,0 +1,214 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across every NMEA 0183 parser,
+/// checksum/framing scanner, formatter-into, and single-fragment AIS decoder,
+/// plus `std.Tape` property and arbitrary-byte fuzz tests.
+namespace nmea_ais
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_nmea_all_sentences() -> bool fails { NmeaAisError } {
+    let m_gga: NmeaMessage = parse_nmea_bytes(r"$GPGGA,092750.000,5321.6802,N,00630.3372,W,1,8,1.03,61.7,M,55.2,M,,*76")?
+    let m_rmc: NmeaMessage = parse_nmea_bytes(r"$GPRMC,225446.33,A,4916.45,N,12311.12,W,000.5,054.7,191194,020.3,E,A*2B")?
+    let m_gsa: NmeaMessage = parse_nmea_bytes(r"$GPGSA,A,3,,,,,,16,18,,22,24,,,3.6,2.1,2.2*3C")?
+    let m_gsv: NmeaMessage = parse_nmea_bytes(r"$GPGSV,2,1,08,01,,083,46,02,17,308,,12,07,344,39,14,22,228,*75")?
+    let m_gll: NmeaMessage = parse_nmea_bytes(r"$GPGLL,5107.0013414,N,11402.3279144,W,205412.00,A,A*73")?
+    let m_vtg: NmeaMessage = parse_nmea_bytes(r"$GPVTG,054.7,T,034.4,M,005.5,N,010.2,K*48")?
+    let m_zda: NmeaMessage = parse_nmea_bytes(r"$GPZDA,160012.71,11,03,2004,-1,00*7D")?
+    let m_hdt: NmeaMessage = parse_nmea_bytes(r"$HEHDT,341.8,T*21")?
+    let m_mwv: NmeaMessage = parse_nmea_bytes(r"$WIMWV,041.1,R,01.0,N,A*16")?
+    let m_dpt: NmeaMessage = parse_nmea_bytes(r"$SDDPT,18.7,0.5,2.0*6C")?
+    let m_txt: NmeaMessage = parse_nmea_bytes(r"$GNTXT,01,01,02,u-blox AG - www.u-blox.com*4E")?
+
+    let out_buf: [u8; 96] = [0u8; 96]
+    let out_len: u64 = format_nmea_into(36u8, "HEHDT,341.8,T", mut out_buf)?
+    let rt_hdt: HdtData = parse_hdt(out_buf[0u64..out_len])?
+
+    m_gga.kind() == .Gga
+        && m_rmc.kind() == .Rmc
+        && m_gsa.kind() == .Gsa
+        && m_gsv.kind() == .Gsv
+        && m_gll.kind() == .Gll
+        && m_vtg.kind() == .Vtg
+        && m_zda.kind() == .Zda
+        && m_hdt.kind() == .Hdt
+        && m_mwv.kind() == .Mwv
+        && m_dpt.kind() == .Dpt
+        && m_txt.kind() == .Txt
+        && rt_hdt.heading_true_deg.is_some()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_ais_class_a_and_base_and_class_b() -> bool fails { NmeaAisError } {
+    let p1: AisClassAPosition = parse_ais_class_a("!AIVDM,1,1,,B,177KQJ5000G?tO`K>RA1wUbN0TKH,0*5C")?
+    let m4: AisMessage = parse_ais_sentence("!AIVDM,1,1,,A,403OviQuMGCqWrRO9>E6fE700@GO,0*4D")?
+    let m18: AisMessage = parse_ais_sentence("!AIVDM,1,1,,B,B52K>;h00Fc>jpUlNV@ikwpUoP06,0*4F")?
+    let m24a: AisMessage = parse_ais_sentence("!AIVDM,1,1,,A,H42O55i18tMET00000000000000,2*6D")?
+    let m24b: AisMessage = parse_ais_sentence("!AIVDM,1,1,,A,H42O55lti4hhhilD3nink000?050,0*40")?
+
+    p1.mmsi == 477_553_000u32
+        && m4.msg_type() == 4u8
+        && m18.msg_type() == 18u8
+        && m24a.msg_type() == 24u8
+        && m24b.msg_type() == 24u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_error_paths() -> bool {
+    let e1: Result<NmeaMessage, NmeaAisError> = try parse_nmea_bytes("")
+    let e2: Result<NmeaMessage, NmeaAisError> = try parse_nmea_bytes(r"$GPGGA,092750.000,5321.6802,N,00630.3372,W,1,8,1.03,61.7,M,55.2,M,,*00")
+    let e3: Result<AisMessage, NmeaAisError> = try parse_ais_sentence("!AIVDM,1,1,,B,BAD*00")
+    e1.is_err() && e2.is_err() && e3.is_err()
+}
+
+test "budget: all NMEA sentence parsers, formatter-into, and single-fragment AIS decoders execute with 0 heap allocs" {
+    assert zero_alloc_nmea_all_sentences()?
+    assert zero_alloc_ais_class_a_and_base_and_class_b()?
+    assert zero_alloc_error_paths()
+}
+
+// --- `std.Tape` Property & Fuzz Tests ---
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn push_2d(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    b.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+priv fn push_3d(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte((48u64 + (v / 100u64) % 10u64).to_u8())
+    b.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    b.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+priv fn push_4d(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte((48u64 + (v / 1000u64) % 10u64).to_u8())
+    b.push_byte((48u64 + (v / 100u64) % 10u64).to_u8())
+    b.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    b.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+test "property: generated GGA sentences round-trip coordinates, time, altitude, and checksum" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: [u8; 102] = [0u8; 102]
+    for _ in 0u64..32u64 {
+        let hh: u64 = t.pick(24u64)
+        let mm: u64 = t.pick(60u64)
+        let ss: u64 = t.pick(60u64)
+        let cs_ms: u64 = t.pick(100u64)
+        let lat_d: u64 = t.pick(90u64)
+        let lat_m: u64 = t.pick(60u64)
+        let lat_f: u64 = t.pick(10_000u64)
+        let south: bool = t.pick(2u64) == 1u64
+        let lon_d: u64 = t.pick(180u64)
+        let lon_m: u64 = t.pick(60u64)
+        let lon_f: u64 = t.pick(10_000u64)
+        let west: bool = t.pick(2u64) == 1u64
+        let sats: u64 = t.pick(24u64)
+
+        let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+        body.push_str("GPGGA,")
+        push_2d(mut body, hh)
+        push_2d(mut body, mm)
+        push_2d(mut body, ss)
+        body.push_byte(46u8)
+        push_2d(mut body, cs_ms)
+        body.push_byte(44u8)
+        push_2d(mut body, lat_d)
+        push_2d(mut body, lat_m)
+        body.push_byte(46u8)
+        push_4d(mut body, lat_f)
+        body.push_str(if south { ",S," } else { ",N," })
+        push_3d(mut body, lon_d)
+        push_2d(mut body, lon_m)
+        body.push_byte(46u8)
+        push_4d(mut body, lon_f)
+        body.push_str(if west { ",W,1," } else { ",E,1," })
+        push_2d(mut body, sats)
+        body.push_str(",1.15,42.5,M,11.2,M,,")
+
+        let n: u64 = format_nmea_into(36u8, body.view_of(), mut buf)?
+        let g: GgaData = parse_gga(buf[0u64..n])?
+
+        let exp_lat: f64 = lat_d.to_f64() + (lat_m.to_f64() + lat_f.to_f64() / 10_000.0) / 60.0
+        let exp_lon: f64 = lon_d.to_f64() + (lon_m.to_f64() + lon_f.to_f64() / 10_000.0) / 60.0
+        let signed_lat: f64 = if south { -exp_lat } else { exp_lat }
+        let signed_lon: f64 = if west { -exp_lon } else { exp_lon }
+
+        let .Some(got_t) = g.fix_time else { assert false; return }
+        assert got_t.hour == hh.to_u8() && got_t.minute == mm.to_u8() && got_t.second == ss.to_u8()
+        assert got_t.nanosecond == (cs_ms * 10_000_000u64).to_u32()
+        let .Some(glat) = g.latitude else { assert false; return }
+        let .Some(glon) = g.longitude else { assert false; return }
+        assert (glat - signed_lat).abs() < 1.0e-11
+        assert (glon - signed_lon).abs() < 1.0e-11
+        assert g.num_satellites == .Some(sats.to_u32())
+    }
+}
+
+test "property: AIS Type 1 BitWriter -> armor -> !AIVDM -> parse_ais_class_a round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let mmsi: u64 = t.pick(1_000_000_000u64)
+        let nav: u64 = t.pick(16u64)
+        let sog_raw: u64 = t.pick(1023u64)
+        let lon_raw: i32 = t.pick(216_000_001u64).to_i64().to_i32() - 108_000_000i32
+        let lat_raw: i32 = t.pick(108_000_001u64).to_i64().to_i32() - 54_000_000i32
+        let cog_raw: u64 = t.pick(3600u64)
+        let hdg_raw: u64 = t.pick(360u64)
+        let ts: u64 = t.pick(60u64)
+        let raim: bool = t.pick(2u64) == 1u64
+
+        let w: BitWriter = BitWriter.new()
+        w.write_u64(6u64, 1u64)?
+        w.write_u64(2u64, 0u64)?
+        w.write_u64(30u64, mmsi)?
+        w.write_u64(4u64, nav)?
+        w.write_i32(8u64, 0i32)?
+        w.write_u64(10u64, sog_raw)?
+        w.write_bool(true)?
+        w.write_i32(28u64, lon_raw)?
+        w.write_i32(27u64, lat_raw)?
+        w.write_u64(12u64, cog_raw)?
+        w.write_u64(9u64, hdg_raw)?
+        w.write_u64(6u64, ts)?
+        w.write_u64(2u64, 0u64)?
+        w.write_u64(3u64, 0u64)?
+        w.write_bool(raim)?
+        w.write_u64(19u64, 0u64)?
+
+        let (armored, fill) = w.to_armored()?
+        let sent: str = format_aivdm(armored, fill, 1u8, 1u8, .None, 65u8, false)?
+        let p: AisClassAPosition = parse_ais_class_a(sent)?
+        assert p.mmsi == mmsi.to_u32()
+        assert p.nav_status == NavStatus.from_u8(nav.to_u8())
+        assert p.timestamp == ts.to_u8() && p.raim == raim
+        let .Some(lon) = p.longitude else { assert false; return }
+        let .Some(lat) = p.latitude else { assert false; return }
+        assert (lon - lon_raw.to_f64() / 600_000.0).abs() < 1.0e-12
+        assert (lat - lat_raw.to_f64() / 600_000.0).abs() < 1.0e-12
+        assert p.true_heading_deg == .Some(hdg_raw.to_u16())
+    }
+}
+
+test "property: arbitrary bytes never trap on parse_nmea_bytes, parse_ais_sentence, or AisReassembler" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let reasm: AisReassembler = AisReassembler.new()
+    for _ in 0u64..48u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 120u64)
+        let slice: [u8] = raw.view_of()
+        let rn: Result<NmeaMessage, NmeaAisError> = try parse_nmea_bytes(slice)
+        let ra: Result<AisMessage, NmeaAisError> = try parse_ais_sentence(slice)
+        let rf: Result<AisFeedResult, NmeaAisError> = try reasm.feed_bytes(slice)
+        assert rn.is_ok() || rn.is_err()
+        assert ra.is_ok() || ra.is_err()
+        assert rf.is_ok() || rf.is_err()
+    }
+}

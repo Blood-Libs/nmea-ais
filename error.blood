@@ -1,0 +1,74 @@
+/// Zero-allocation error diagnostics for NMEA 0183 framing, checksum, field parsing,
+/// formatting, and ITU-R M.1371 AIS encapsulation, 6-bit armor, reassembly, and bit decoding.
+namespace nmea_ais
+
+/// Unified zero-allocation error type for all `nmea_ais` operations.
+@derive(Copy, Eq, Show)
+pub enum NmeaAisError {
+    /// Input sentence or payload is empty.
+    EmptyInput,
+    /// Input contains non-ASCII bytes (`>= 0x80`).
+    NonAscii { pub at: u64 },
+    /// Sentence exceeds the maximum permitted NMEA/AIS frame length.
+    SentenceTooLong { pub len: u64, pub max_len: u64 },
+    /// Missing or invalid leading delimiter (`$` or `!`), header, or `*HH` checksum framing.
+    InvalidFraming { pub at: u64 },
+    /// Invalid hexadecimal digit in the `*HH` checksum suffix.
+    InvalidChecksumHex { pub at: u64 },
+    /// XOR checksum computed over the sentence body does not match the `*HH` suffix.
+    ChecksumMismatch { pub expected: u8, pub found: u8 },
+    /// Sentence type is not recognized or not supported by this parser.
+    UnsupportedSentence { pub b0: u8, pub b1: u8, pub b2: u8 },
+    /// Wrong sentence header passed to a typed sentence parser.
+    WrongSentenceType,
+    /// Talker ID is unsupported for this sentence (e.g. unknown GNSS constellation in GSV).
+    UnknownTalker { pub b0: u8, pub b1: u8 },
+    /// Malformed or unexpected field syntax at byte offset `at`.
+    InvalidField { pub at: u64 },
+    /// Numeric field is out of valid domain range (time, date, coordinate, DOP, or integer bounds).
+    ValueOutOfRange { pub at: u64 },
+    /// Explicit GNSS System ID conflicts with the sentence's talker ID.
+    SystemIdMismatch,
+    /// Parameter length exceeds fixed capacity (e.g. TXT payload > 64 bytes or GSA PRNs > 24).
+    CapacityExceeded { pub max_len: u64 },
+    /// Caller-supplied output buffer is too small to hold the formatted bytes.
+    BufferTooSmall { pub needed: u64, pub available: u64 },
+    /// Invalid 6-bit armored ASCII byte outside `[48..=87] U [96..=119]`.
+    InvalidArmorByte { pub byte: u8, pub at: u64 },
+    /// Invalid AIS fill-bit count (must be `0..=5`, or `0` on non-final fragments).
+    InvalidFillBits { pub fill_bits: u8 },
+    /// Invalid AIS fragment metadata (count, sequence number, or out-of-order fragment).
+    InvalidFragment { pub frag_num: u8, pub frag_count: u8 },
+    /// AIS bit payload is shorter than required for the message type.
+    TruncatedBitPayload { pub needed_bits: u64, pub available_bits: u64 },
+    /// AIS message type ID (`1..=27`) is not implemented by the typed decoder.
+    UnsupportedAisType { pub msg_type: u8 },
+    /// AIS Type 24 part number is outside `{0, 1}`.
+    InvalidAisPartNumber { pub part_num: u8 },
+}
+
+/// Format an `NmeaAisError` into a human-readable diagnostic string.
+pub fn NmeaAisError.format(e: NmeaAisError) -> str {
+    match e {
+        .EmptyInput => "input is empty",
+        .NonAscii { at } => "non-ASCII byte at offset ${at}",
+        .SentenceTooLong { len, max_len } => "sentence length ${len} exceeds maximum ${max_len}",
+        .InvalidFraming { at } => "invalid NMEA/AIS sentence framing at offset ${at}",
+        .InvalidChecksumHex { at } => "invalid hexadecimal checksum digit at offset ${at}",
+        .ChecksumMismatch { expected, found } => "checksum mismatch: expected ${expected}, found ${found}",
+        .UnsupportedSentence { b0, b1, b2 } => "unsupported NMEA sentence type (${b0}, ${b1}, ${b2})",
+        .WrongSentenceType => "sentence header does not match requested parser",
+        .UnknownTalker { b0, b1 } => "unknown or unsupported talker ID (${b0}, ${b1})",
+        .InvalidField { at } => "invalid field syntax at offset ${at}",
+        .ValueOutOfRange { at } => "field value out of valid range at offset ${at}",
+        .SystemIdMismatch => "trailing GNSS system ID conflicts with talker ID",
+        .CapacityExceeded { max_len } => "field or item count exceeds capacity ${max_len}",
+        .BufferTooSmall { needed, available } => "output buffer too small: needed ${needed} bytes, available ${available}",
+        .InvalidArmorByte { byte, at } => "invalid AIS 6-bit armor byte ${byte} at offset ${at}",
+        .InvalidFillBits { fill_bits } => "invalid AIS fill bits ${fill_bits} (expected 0..=5)",
+        .InvalidFragment { frag_num, frag_count } => "invalid AIS fragment ${frag_num}/${frag_count}",
+        .TruncatedBitPayload { needed_bits, available_bits } => "AIS payload truncated: needed ${needed_bits} bits, available ${available_bits}",
+        .UnsupportedAisType { msg_type } => "unsupported AIS message type ${msg_type}",
+        .InvalidAisPartNumber { part_num } => "invalid AIS Type 24 part number ${part_num}",
+    }
+}

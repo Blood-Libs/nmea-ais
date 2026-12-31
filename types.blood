@@ -1,0 +1,731 @@
+/// Core zero-allocation NMEA 0183 types, sentence data structures, and `NmeaState` stream aggregator.
+namespace nmea_ais
+
+/// Maximum accepted NMEA 0183 / AIS encapsulated sentence length in bytes (matches `gpsd`/`AeroRust/nmea`).
+pub const MAX_SENTENCE_LEN: u64 = 102u64
+
+/// Maximum TXT message payload length stored inline in `TxtData`.
+pub const MAX_TXT_LEN: u64 = 64u64
+
+/// Maximum active PRNs stored inline in a single `GsaData` sentence.
+pub const MAX_GSA_PRNS: u64 = 24u64
+
+/// Two-byte NMEA 0183 Talker ID (e.g. `GP`, `GN`, `GL`, `GA`, `GB`, `BD`, `AI`, `AB`, `II`).
+@derive(Copy, Eq, Show)
+pub struct TalkerId {
+    /// First uppercase ASCII character of the talker ID.
+    pub b0: u8,
+    /// Second uppercase ASCII character of the talker ID.
+    pub b1: u8,
+}
+
+/// Construct a `TalkerId` from two ASCII bytes.
+@inline(always)
+pub fn TalkerId.new(b0: u8, b1: u8) -> TalkerId {
+    TalkerId { b0, b1 }
+}
+
+/// Pack both talker ASCII bytes into a `u16` (`(b0 << 8) | b1`) for fast branching.
+@inline(always)
+pub fn TalkerId.code(t: TalkerId) -> u16 {
+    (t.b0.to_u16() << 8u16) | t.b1.to_u16()
+}
+
+/// Convert a `TalkerId` into a 2-byte inline `str` (zero heap allocation).
+@inline
+pub fn TalkerId.to_str(t: TalkerId) -> str {
+    let out: str = ""
+    let b0: u8 = t.b0
+    if b0 < 128u8 {
+        out.push_byte(b0)
+    }
+    let b1: u8 = t.b1
+    if b1 < 128u8 {
+        out.push_byte(b1)
+    }
+    out
+}
+
+/// Return the GNSS constellation implied by this talker ID, if unambiguous.
+@inline
+pub fn TalkerId.gnss_system(t: TalkerId) -> Option<GnssSystem> {
+    match t.code() {
+        0x4750u16 => .Some(.Gps),      // "GP"
+        0x474Cu16 => .Some(.Glonass),  // "GL"
+        0x4741u16 => .Some(.Galileo),  // "GA"
+        0x4244u16 => .Some(.Beidou),   // "BD"
+        0x4742u16 => .Some(.Beidou),   // "GB"
+        0x4751u16 => .Some(.Qzss),     // "GQ"
+        0x515Au16 => .Some(.Qzss),     // "QZ"
+        0x4749u16 => .Some(.NavIc),    // "GI"
+        0x474Eu16 => .Some(.MultiGnss), // "GN"
+        _ => .None,
+    }
+}
+
+/// GNSS satellite constellation identifier (NMEA 0183 talkers & NMEA 4.10+ System ID).
+@derive(Copy, Eq, Show)
+pub enum GnssSystem {
+    /// GPS (System ID 1, talker `GP`).
+    Gps,
+    /// GLONASS (System ID 2, talker `GL`).
+    Glonass,
+    /// Galileo (System ID 3, talker `GA`).
+    Galileo,
+    /// BeiDou / BDS (System ID 4, talkers `GB`/`BD`).
+    Beidou,
+    /// QZSS (System ID 5, talkers `GQ`/`QZ`/`PQ`).
+    Qzss,
+    /// NavIC / IRNSS (System ID 6, talker `GI`).
+    NavIc,
+    /// Combined multi-constellation GNSS (`GN`).
+    MultiGnss,
+}
+
+/// Convert an NMEA 4.10+ GSA System ID integer (`1..=6`) into `GnssSystem`.
+@inline
+pub fn GnssSystem.from_system_id(id: u8) -> Option<GnssSystem> {
+    match id {
+        1u8 => .Some(.Gps),
+        2u8 => .Some(.Glonass),
+        3u8 => .Some(.Galileo),
+        4u8 => .Some(.Beidou),
+        5u8 => .Some(.Qzss),
+        6u8 => .Some(.NavIc),
+        _ => .None,
+    }
+}
+
+/// Return the NMEA 4.10+ numeric system ID (`1..=6`), or `0` for `MultiGnss`.
+@inline
+pub fn GnssSystem.system_id(g: GnssSystem) -> u8 {
+    match g {
+        .Gps => 1u8,
+        .Glonass => 2u8,
+        .Galileo => 3u8,
+        .Beidou => 4u8,
+        .Qzss => 5u8,
+        .NavIc => 6u8,
+        .MultiGnss => 0u8,
+    }
+}
+
+/// NMEA 0183 three-letter sentence formatter identifier.
+@derive(Copy, Eq, Show)
+pub enum SentenceKind {
+    Gga,
+    Rmc,
+    Gsa,
+    Gsv,
+    Gll,
+    Vtg,
+    Zda,
+    Hdt,
+    Hdm,
+    Mwv,
+    Dbt,
+    Dpt,
+    Rot,
+    Txt,
+    Vdm,
+    Vdo,
+    Unknown { pub b0: u8, pub b1: u8, pub b2: u8 },
+}
+
+/// Classify a 3-byte ASCII sentence type using a packed `u32` tag.
+@inline
+pub fn SentenceKind.from_bytes(b0: u8, b1: u8, b2: u8) -> SentenceKind {
+    let tag: u32 = (b0.to_u32() << 16u32) | (b1.to_u32() << 8u32) | b2.to_u32()
+    match tag {
+        0x474741u32 => .Gga, // "GGA"
+        0x524D43u32 => .Rmc, // "RMC"
+        0x475341u32 => .Gsa, // "GSA"
+        0x475356u32 => .Gsv, // "GSV"
+        0x474C4Cu32 => .Gll, // "GLL"
+        0x565447u32 => .Vtg, // "VTG"
+        0x5A4441u32 => .Zda, // "ZDA"
+        0x484454u32 => .Hdt, // "HDT"
+        0x48444Du32 => .Hdm, // "HDM"
+        0x4D5756u32 => .Mwv, // "MWV"
+        0x444254u32 => .Dbt, // "DBT"
+        0x445054u32 => .Dpt, // "DPT"
+        0x524F54u32 => .Rot, // "ROT"
+        0x545854u32 => .Txt, // "TXT"
+        0x56444Du32 => .Vdm, // "VDM"
+        0x56444Fu32 => .Vdo, // "VDO"
+        _ => .Unknown { b0, b1, b2 },
+    }
+}
+
+/// UTC civil time of day parsed from NMEA `hhmmss[.sss]` fields.
+@derive(Copy, Eq, Show)
+pub struct UtcTime {
+    /// Hour (`0..=23`).
+    pub hour: u8,
+    /// Minute (`0..=59`).
+    pub minute: u8,
+    /// Second (`0..=59`).
+    pub second: u8,
+    /// Subsecond nanoseconds (`0..=999_999_999`).
+    pub nanosecond: u32,
+}
+
+/// Return whole milliseconds component (`0..=999`).
+@inline(always)
+pub fn UtcTime.millisecond(t: UtcTime) -> u16 {
+    (t.nanosecond / 1_000_000u32).to_u16()
+}
+
+/// UTC calendar date parsed from NMEA `ddmmyy` (RMC) or `dd,mm,yyyy` (ZDA).
+@derive(Copy, Eq, Show)
+pub struct UtcDate {
+    /// Four-digit calendar year (e.g. `2026`).
+    pub year: u16,
+    /// Month (`1..=12`).
+    pub month: u8,
+    /// Day of month (`1..=31`).
+    pub day: u8,
+}
+
+/// GGA GPS Fix Quality indicator (field 6).
+@derive(Copy, Eq, Show)
+pub enum FixQuality {
+    /// `0`: Fix not available or invalid.
+    Invalid,
+    /// `1`: GPS SPS Mode, fix valid.
+    Gps,
+    /// `2`: Differential GPS, SPS Mode, fix valid.
+    Dgps,
+    /// `3`: GPS PPS Mode, fix valid.
+    Pps,
+    /// `4`: Real Time Kinematic (RTK) integer fixed.
+    Rtk,
+    /// `5`: Float RTK.
+    FloatRtk,
+    /// `6`: Estimated (dead reckoning) mode.
+    Estimated,
+    /// `7`: Manual input mode.
+    Manual,
+    /// `8`: Simulation mode.
+    Simulation,
+}
+
+/// Return `true` for active satellite-derived fix qualities (`Gps`, `Dgps`, `Pps`, `Rtk`, `FloatRtk`).
+@inline
+pub fn FixQuality.is_valid(q: FixQuality) -> bool {
+    match q {
+        .Gps | .Dgps | .Pps | .Rtk | .FloatRtk => true,
+        .Invalid | .Estimated | .Manual | .Simulation => false,
+    }
+}
+
+/// Return numeric NMEA code `0..=8` for `FixQuality`.
+@inline
+pub fn FixQuality.code(q: FixQuality) -> u8 {
+    match q {
+        .Invalid => 0u8,
+        .Gps => 1u8,
+        .Dgps => 2u8,
+        .Pps => 3u8,
+        .Rtk => 4u8,
+        .FloatRtk => 5u8,
+        .Estimated => 6u8,
+        .Manual => 7u8,
+        .Simulation => 8u8,
+    }
+}
+
+/// RMC status of fix (field 2: `A`, `D`, or `V`).
+@derive(Copy, Eq, Show)
+pub enum RmcStatus {
+    /// `A`: Autonomous / Data valid.
+    Autonomous,
+    /// `D`: Differential / Data valid.
+    Differential,
+    /// `V`: Navigation receiver warning / Invalid.
+    Invalid,
+}
+
+/// Return `true` if `s` is `Autonomous` or `Differential`.
+@inline
+pub fn RmcStatus.is_valid(s: RmcStatus) -> bool {
+    match s {
+        .Autonomous | .Differential => true,
+        .Invalid => false,
+    }
+}
+
+/// NMEA 2.3+ FAA Mode Indicator.
+@derive(Copy, Eq, Show)
+pub enum FaaMode {
+    /// `A`: Autonomous mode.
+    Autonomous,
+    /// `C`: Caution (vendor extension).
+    Caution,
+    /// `D`: Differential mode.
+    Differential,
+    /// `E`: Estimated (dead reckoning).
+    Estimated,
+    /// `F`: Float RTK.
+    FloatRtk,
+    /// `M`: Manual input mode.
+    Manual,
+    /// `N`: Data not valid.
+    DataNotValid,
+    /// `P`: Precise (NMEA 4.0+).
+    Precise,
+    /// `R`: Fixed RTK integer mode.
+    FixedRtk,
+    /// `S`: Simulator mode.
+    Simulator,
+    /// `U`: Unsafe (vendor extension).
+    Unsafe,
+}
+
+/// Parse an ASCII FAA mode character byte.
+@inline
+pub fn FaaMode.from_byte(b: u8) -> Option<FaaMode> {
+    match b {
+        65u8 => .Some(.Autonomous),   // 'A'
+        67u8 => .Some(.Caution),      // 'C'
+        68u8 => .Some(.Differential), // 'D'
+        69u8 => .Some(.Estimated),    // 'E'
+        70u8 => .Some(.FloatRtk),     // 'F'
+        77u8 => .Some(.Manual),       // 'M'
+        78u8 => .Some(.DataNotValid), // 'N'
+        80u8 => .Some(.Precise),      // 'P'
+        82u8 => .Some(.FixedRtk),     // 'R'
+        83u8 => .Some(.Simulator),    // 'S'
+        85u8 => .Some(.Unsafe),       // 'U'
+        _ => .None,
+    }
+}
+
+/// Return the canonical `FixQuality` corresponding to an `FaaMode`.
+@inline
+pub fn FaaMode.to_fix_quality(m: FaaMode) -> FixQuality {
+    match m {
+        .Autonomous => .Gps,
+        .Differential | .Precise => .Dgps,
+        .Estimated => .Estimated,
+        .FloatRtk => .FloatRtk,
+        .FixedRtk => .Rtk,
+        .Manual => .Manual,
+        .Simulator => .Simulation,
+        .DataNotValid | .Caution | .Unsafe => .Invalid,
+    }
+}
+
+/// NMEA 4.1+ RMC Navigational Status (field 13).
+@derive(Copy, Eq, Show)
+pub enum RmcNavStatus {
+    Autonomous,
+    Differential,
+    Estimated,
+    Manual,
+    NotValid,
+    Simulator,
+    Valid,
+}
+
+/// GSA mode 1: satellite selection mode (`M` manual, `A` automatic).
+@derive(Copy, Eq, Show)
+pub enum GsaSelectionMode {
+    Manual,
+    Automatic,
+}
+
+/// GSA mode 2: fix dimension (`1` = no fix, `2` = 2D, `3` = 3D).
+@derive(Copy, Eq, Show)
+pub enum GsaFixMode {
+    NoFix,
+    Fix2D,
+    Fix3D,
+}
+
+/// Single satellite observation from a GSV sentence.
+@derive(Copy, Eq, Show)
+pub struct SatelliteInfo {
+    /// GNSS constellation of this satellite.
+    pub gnss: GnssSystem,
+    /// Satellite PRN / SVID number.
+    pub prn: u32,
+    /// Elevation in degrees (`-90..=90`), if present.
+    pub elevation_deg: Option<f32>,
+    /// Azimuth in degrees true (`0..=359`), if present.
+    pub azimuth_deg: Option<f32>,
+    /// Signal-to-noise ratio (C/N0) in dB-Hz (`0..=99`), if present.
+    pub snr_db: Option<f32>,
+    /// Optional NMEA 4.10+ hex Signal ID (`0x0..=0xF`).
+    pub signal_id: Option<u8>,
+}
+
+/// MWV wind angle reference (`R` = Relative to bow, `T` = Theoretical / True).
+@derive(Copy, Eq, Show)
+pub enum WindReference {
+    Relative,
+    Theoretical,
+}
+
+/// MWV wind speed measurement unit (`K`, `M`, `N`, `S`).
+@derive(Copy, Eq, Show)
+pub enum WindSpeedUnit {
+    KilometersPerHour,
+    MetersPerSecond,
+    Knots,
+    StatuteMilesPerHour,
+}
+
+/// Zero-copy verified NMEA/AIS frame header pointing into the caller's byte slice.
+@derive(Copy, Eq, Show)
+pub struct NmeaFrame {
+    /// Leading framing delimiter (`'$'` = `36u8` or `'!'` = `33u8`).
+    pub prefix: u8,
+    /// Two-byte talker identifier.
+    pub talker: TalkerId,
+    /// Three-byte sentence kind.
+    pub kind: SentenceKind,
+    /// Start byte offset of payload data immediately following the comma after sentence ID.
+    pub data_start: u64,
+    /// End byte offset (index of `'*'`) of payload data.
+    pub data_end: u64,
+    /// Verified 8-bit XOR checksum.
+    pub checksum: u8,
+}
+
+// --- Sentence Data Structs (zero heap allocations) ---
+
+/// GGA — Global Positioning System Fix Data.
+@derive(Eq, Show)
+pub struct GgaData {
+    pub talker: TalkerId,
+    pub fix_time: Option<UtcTime>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub fix_quality: FixQuality,
+    pub num_satellites: Option<u32>,
+    pub hdop: Option<f32>,
+    pub altitude_m: Option<f32>,
+    pub geoid_separation_m: Option<f32>,
+    pub dgps_age_s: Option<f32>,
+    pub dgps_station_id: Option<u16>,
+}
+
+/// RMC — Recommended Minimum Navigation Information.
+@derive(Eq, Show)
+pub struct RmcData {
+    pub talker: TalkerId,
+    pub fix_time: Option<UtcTime>,
+    pub status: RmcStatus,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub speed_knots: Option<f32>,
+    pub true_course_deg: Option<f32>,
+    pub fix_date: Option<UtcDate>,
+    pub magnetic_variation_deg: Option<f32>,
+    pub faa_mode: Option<FaaMode>,
+    pub nav_status: Option<RmcNavStatus>,
+}
+
+/// GSA — GNSS DOP and Active Satellites.
+@derive(Eq, Show)
+pub struct GsaData {
+    pub talker: TalkerId,
+    pub selection_mode: GsaSelectionMode,
+    pub fix_mode: GsaFixMode,
+    /// Active satellite PRNs in slots `0..prn_count`.
+    pub prns: [u32; 24],
+    /// Number of populated PRNs in `prns` (`0..=24`).
+    pub prn_count: u8,
+    pub pdop: Option<f32>,
+    pub hdop: Option<f32>,
+    pub vdop: Option<f32>,
+    /// NMEA 4.10+ System ID (or inferred from talker ID when unambiguous).
+    pub system: Option<GnssSystem>,
+}
+
+/// Return the active PRN at index `idx`, or `.None` if `idx >= prn_count`.
+@inline
+pub fn GsaData.prn_at(g: GsaData, idx: u64) -> Option<u32> {
+    if idx < g.prn_count.to_u64() {
+        .Some(g.prns[idx])
+    } else {
+        .None
+    }
+}
+
+/// GSV — GNSS Satellites in View (up to 4 satellites per sentence).
+@derive(Eq, Show)
+pub struct GsvData {
+    pub talker: TalkerId,
+    pub gnss: GnssSystem,
+    pub total_msgs: u16,
+    pub msg_num: u16,
+    pub sats_in_view: u16,
+    pub sats: [Option<SatelliteInfo>; 4],
+    pub signal_id: Option<u8>,
+}
+
+/// GLL — Geographic Position — Latitude/Longitude.
+@derive(Copy, Eq, Show)
+pub struct GllData {
+    pub talker: TalkerId,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub fix_time: Option<UtcTime>,
+    pub valid: bool,
+    pub faa_mode: Option<FaaMode>,
+}
+
+/// VTG — Track Made Good and Ground Speed.
+@derive(Copy, Eq, Show)
+pub struct VtgData {
+    pub talker: TalkerId,
+    pub true_track_deg: Option<f32>,
+    pub magnetic_track_deg: Option<f32>,
+    pub speed_knots: Option<f32>,
+    pub speed_kph: Option<f32>,
+    pub faa_mode: Option<FaaMode>,
+}
+
+/// Return ground speed in knots, converting from `speed_kph / 1.852` if `speed_knots` is absent.
+@inline
+pub fn VtgData.speed_over_ground_knots(v: VtgData) -> Option<f32> {
+    if v.speed_knots is .Some(kn) {
+        .Some(kn)
+    } else if v.speed_kph is .Some(kph) {
+        .Some((kph.to_f64() / 1.852).to_f32())
+    } else {
+        .None
+    }
+}
+
+/// ZDA — Time & Date (UTC time, calendar date, and local time zone offset).
+@derive(Copy, Eq, Show)
+pub struct ZdaData {
+    pub talker: TalkerId,
+    pub utc_time: Option<UtcTime>,
+    pub day: Option<u8>,
+    pub month: Option<u8>,
+    pub year: Option<u16>,
+    pub local_zone_hours: Option<i8>,
+    pub local_zone_minutes: Option<i8>,
+}
+
+/// Construct a validated `UtcDate` when `year`, `month`, and `day` are all present and calendar-valid.
+pub fn ZdaData.utc_date(z: ZdaData) -> Option<UtcDate> {
+    let .Some(y) = z.year else { return .None }
+    let .Some(m) = z.month else { return .None }
+    let .Some(d) = z.day else { return .None }
+    if is_valid_calendar_date(y, m, d) {
+        .Some(UtcDate { year: y, month: m, day: d })
+    } else {
+        .None
+    }
+}
+
+/// HDT — Heading, True.
+@derive(Copy, Eq, Show)
+pub struct HdtData {
+    pub talker: TalkerId,
+    pub heading_true_deg: Option<f32>,
+}
+
+/// HDM — Heading, Magnetic.
+@derive(Copy, Eq, Show)
+pub struct HdmData {
+    pub talker: TalkerId,
+    pub heading_magnetic_deg: Option<f32>,
+}
+
+/// MWV — Wind Speed and Angle.
+@derive(Copy, Eq, Show)
+pub struct MwvData {
+    pub talker: TalkerId,
+    pub wind_angle_deg: Option<f32>,
+    pub reference: Option<WindReference>,
+    pub wind_speed: Option<f32>,
+    pub speed_unit: Option<WindSpeedUnit>,
+    pub valid: bool,
+}
+
+/// DBT — Depth Below Transducer (feet, meters, fathoms).
+@derive(Copy, Eq, Show)
+pub struct DbtData {
+    pub talker: TalkerId,
+    pub depth_feet: Option<f64>,
+    pub depth_meters: Option<f64>,
+    pub depth_fathoms: Option<f64>,
+}
+
+/// DPT — Depth of Water (depth relative to transducer, offset, and optional max range scale).
+@derive(Copy, Eq, Show)
+pub struct DptData {
+    pub talker: TalkerId,
+    pub depth_meters: Option<f64>,
+    pub offset_meters: Option<f64>,
+    pub max_range_scale_m: Option<f64>,
+}
+
+/// ROT — Rate of Turn (degrees per minute, negative = bow turns to port).
+@derive(Copy, Eq, Show)
+pub struct RotData {
+    pub talker: TalkerId,
+    pub rate_of_turn_deg_per_min: Option<f32>,
+    pub valid: bool,
+}
+
+/// TXT — Text Transmission (up to 64 ASCII bytes inline, zero heap allocations).
+@derive(Eq, Show)
+pub struct TxtData {
+    pub talker: TalkerId,
+    pub total_msgs: u8,
+    pub msg_num: u8,
+    pub severity: u8,
+    pub text_buf: [u8; 64],
+    pub text_len: u8,
+}
+
+/// Materialize the TXT message payload as an owned `str`.
+pub fn TxtData.text(t: TxtData) -> str {
+    ascii_buf_to_str(t.text_buf, t.text_len.to_u64())
+}
+
+/// Unified parsed NMEA 0183 sentence result (zero heap allocation).
+@derive(Eq, Show)
+pub enum NmeaMessage {
+    Gga(GgaData),
+    Rmc(RmcData),
+    Gsa(GsaData),
+    Gsv(GsvData),
+    Gll(GllData),
+    Vtg(VtgData),
+    Zda(ZdaData),
+    Hdt(HdtData),
+    Hdm(HdmData),
+    Mwv(MwvData),
+    Dbt(DbtData),
+    Dpt(DptData),
+    Rot(RotData),
+    Txt(TxtData),
+}
+
+/// Return the `SentenceKind` corresponding to a parsed `NmeaMessage`.
+@inline
+pub fn NmeaMessage.kind(m: NmeaMessage) -> SentenceKind {
+    match m {
+        .Gga(_) => .Gga,
+        .Rmc(_) => .Rmc,
+        .Gsa(_) => .Gsa,
+        .Gsv(_) => .Gsv,
+        .Gll(_) => .Gll,
+        .Vtg(_) => .Vtg,
+        .Zda(_) => .Zda,
+        .Hdt(_) => .Hdt,
+        .Hdm(_) => .Hdm,
+        .Mwv(_) => .Mwv,
+        .Dbt(_) => .Dbt,
+        .Dpt(_) => .Dpt,
+        .Rot(_) => .Rot,
+        .Txt(_) => .Txt,
+    }
+}
+
+/// Stateful NMEA 0183 navigation aggregator updated incrementally from a sentence stream.
+@derive(Eq, Show)
+pub struct NmeaState {
+    pub fix_time: Option<UtcTime>,
+    pub fix_date: Option<UtcDate>,
+    pub fix_quality: Option<FixQuality>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub altitude_m: Option<f32>,
+    pub geoid_separation_m: Option<f32>,
+    pub speed_knots: Option<f32>,
+    pub true_course_deg: Option<f32>,
+    pub heading_true_deg: Option<f32>,
+    pub heading_magnetic_deg: Option<f32>,
+    pub depth_meters: Option<f64>,
+    pub wind_angle_deg: Option<f32>,
+    pub wind_speed: Option<f32>,
+    pub rate_of_turn_deg_per_min: Option<f32>,
+    pub num_satellites: Option<u32>,
+    pub pdop: Option<f32>,
+    pub hdop: Option<f32>,
+    pub vdop: Option<f32>,
+    pub active_prns: Vec<u32>,
+    pub satellites_in_view: Vec<SatelliteInfo>,
+    pub last_txt: Option<TxtData>,
+    pub sentences_processed: u64,
+}
+
+/// Create an empty `NmeaState` aggregator.
+pub fn NmeaState.new() -> NmeaState {
+    NmeaState {
+        fix_time: .None,
+        fix_date: .None,
+        fix_quality: .None,
+        latitude: .None,
+        longitude: .None,
+        altitude_m: .None,
+        geoid_separation_m: .None,
+        speed_knots: .None,
+        true_course_deg: .None,
+        heading_true_deg: .None,
+        heading_magnetic_deg: .None,
+        depth_meters: .None,
+        wind_angle_deg: .None,
+        wind_speed: .None,
+        rate_of_turn_deg_per_min: .None,
+        num_satellites: .None,
+        pdop: .None,
+        hdop: .None,
+        vdop: .None,
+        active_prns: Vec.new<u32>(),
+        satellites_in_view: Vec.new<SatelliteInfo>(),
+        last_txt: .None,
+        sentences_processed: 0u64,
+    }
+}
+
+/// Return altitude above WGS84 ellipsoid (`altitude_m + geoid_separation_m`), if both are present.
+pub fn NmeaState.ellipsoidal_altitude_m(s: NmeaState) -> Option<f32> {
+    let .Some(alt) = s.altitude_m else { return .None }
+    let .Some(sep) = s.geoid_separation_m else { return .None }
+    .Some(alt + sep)
+}
+
+// --- Shared Pure Helpers ---
+
+/// Build an owned `str` from ASCII bytes `buf[0..len]` (inline zero-alloc when `len <= 23`).
+@inline
+priv fn ascii_buf_to_str(buf: [u8], len: u64) -> str {
+    let n: u64 = if len <= buf.len() { len } else { buf.len() }
+    let out: str = if n <= 23u64 { "" } else { std.text.with_capacity(n) }
+    for i in 0u64..n {
+        let ch: u8 = buf[i]
+        if ch < 128u8 {
+            out.push_byte(ch)
+        }
+    }
+    out
+}
+
+/// Return `true` if `(year, month, day)` is a valid Gregorian calendar date.
+@inline
+priv fn is_valid_calendar_date(year: u16, month: u8, day: u8) -> bool {
+    if month < 1u8 || month > 12u8 || day < 1u8 {
+        return false
+    }
+    let max_day: u8 = match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8,
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8,
+        2u8 => {
+            let y: u32 = year.to_u32()
+            let leap: bool = ((y % 4u32) == 0u32 && (y % 100u32) != 0u32) || ((y % 400u32) == 0u32)
+            if leap { 29u8 } else { 28u8 }
+        }
+        _ => 0u8,
+    }
+    day <= max_day
+}
