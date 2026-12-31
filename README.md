@@ -1,5 +1,9 @@
 # `nmea_ais`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/nmea-ais@v0.1.0 --name nmea_ais` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) **NMEA 0183** GNSS/maritime parser and **ITU-R M.1371-5 AIS** multi-fragment decoder.
 
 - **100% Pure Blood:** `caps: []`, `0 unsafe`, `0 extern service`, zero external dependencies (`std` only), zero disk/network I/O.
@@ -102,6 +106,27 @@ blood check
 blood lint
 blood test --engine vm
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `chrono` 0.4 + `nmea` 0.8.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`7249982143315780991`), ABBA interleaving, and `5×` liveness gates. Full harness and all 108 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Workload `105-nmea-ais` — NMEA 0183 Multi-Constellation GNSS Stream Parsing
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.226 ms/call | 0.500 ms/call | **Blood 2.21× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1660 KiB | 1968 KiB | -16% |
+| **Native ELF binary** (stripped release) | 182.8 KiB | 453.6 KiB | -60% |
+| **Release build time** (cold) | 2.0s | 6.4s | 3.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.391 ms/call | 0.826 ms/call | **Blood 2.11× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 45.4 KiB / **17.4 KiB** | 193.8 KiB / 70.1 KiB | -75% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 31.3 KiB / **13.0 KiB** | 155.3 KiB / 65.7 KiB | -80% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` (1.34s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.21× faster natively** (`0.226 ms` vs `0.500 ms`) and **Blood is 2.11× faster in WASM32** (-80% `Oz` gz), with `0 unsafe`, `caps: []`, -60% native ELF, and -16% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
