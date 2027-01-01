@@ -1,8 +1,18 @@
 # `nmea_ais`
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/nmea-ais@v0.1.0 --name nmea_ais` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/nmea-ais/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/nmea-ais/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/nmea-ais@v0.1.0 --name nmea_ais`
+> **Docs & Benchmarks:** [blood-libs.github.io/nmea-ais/](https://blood-libs.github.io/nmea-ais/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Parsers, Queries & Languages
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.226 ms | 0.500 ms | **Blood 2.21× faster** |
+| WASM32 `Oz` gz | 13.0 KiB | 65.7 KiB | -80% |
+| Native ELF / RSS | 182.8 KiB / 1660 KiB | 453.6 KiB / 1968 KiB | -60% ELF |
+| LLVM Tests | 22/22 passed (1.34s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood (`v0.0.26`) **NMEA 0183** GNSS/maritime parser and **ITU-R M.1371-5 AIS** multi-fragment decoder.
 
