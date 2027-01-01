@@ -24,3 +24,6 @@
 - `nmea.blood` (1282 LOC, 16 pub fn, 0 pub types)
 - `scanner.blood` (695 LOC, 5 pub fn, 0 pub types)
 - `types.blood` (731 LOC, 0 pub fn, 34 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
